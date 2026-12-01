@@ -1872,6 +1872,9 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 				correlationData = pk.Properties.CorrelationData
 				log.Printf("[DEBUG] PUBLISH with correlation data from client %s: %d bytes", clientID, len(correlationData))
 			}
+			// MQTT 5.0 Content Type must survive broker forwarding (e.g. A2A uses
+			// application/a2a+json to identify JSON-RPC payloads).
+			contentType := pk.Properties.ContentType
 
 			log.Printf("[DEBUG] PUBLISH received from client %s: topic=%s, resolved_topic=%s, qos=%d, retain=%t, payload_size=%d, user_props=%d, topic_alias=%d, response_topic=%s",
 				clientID, pk.TopicName, resolvedTopic, publishQoS, pk.FixedHeader.Retain, len(pk.Payload), len(userProperties), pk.Properties.TopicAlias, responseTopic)
@@ -1996,7 +1999,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			retainFlag := pk.FixedHeader.Retain
 
 			if !skipProcessing {
-				go b.processPublishPostAck(clientID, resolvedTopic, payloadCopy, publishQoS, retainFlag, userPropsCopy, responseTopic, correlationCopy)
+				go b.processPublishPostAck(clientID, resolvedTopic, payloadCopy, publishQoS, retainFlag, userPropsCopy, responseTopic, correlationCopy, contentType)
 			}
 
 		case packets.Puback:
@@ -2472,7 +2475,7 @@ func (b *Broker) markAndCheckDuplicate(clientID string, packetID uint16) bool {
 }
 
 // processPublishPostAck performs publish processing that can happen after acknowledgments are sent.
-func (b *Broker) processPublishPostAck(clientID, resolvedTopic string, payload []byte, publishQoS byte, retain bool, userProperties map[string][]byte, responseTopic string, correlationData []byte) {
+func (b *Broker) processPublishPostAck(clientID, resolvedTopic string, payload []byte, publishQoS byte, retain bool, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) {
 	if retain {
 		log.Printf("[DEBUG] PUBLISH with RETAIN flag from client %s to topic %s", clientID, resolvedTopic)
 		ctx := context.Background()
@@ -2484,7 +2487,7 @@ func (b *Broker) processPublishPostAck(clientID, resolvedTopic string, payload [
 	}
 
 	// Route the published message to subscribers with request-response properties
-	b.routePublishWithRequestResponse(resolvedTopic, payload, publishQoS, userProperties, responseTopic, correlationData)
+	b.routePublishWithRequestResponse(resolvedTopic, payload, publishQoS, userProperties, responseTopic, correlationData, contentType)
 
 	// Route to connectors for external systems
 	go b.routeToConnectors(resolvedTopic, payload, publishQoS, userProperties, responseTopic, correlationData)
@@ -2543,9 +2546,9 @@ func (b *Broker) routePublishWithUserProperties(topicName string, payload []byte
 }
 
 // routePublishWithRequestResponse sends a message with request-response properties to all local and remote subscribers of a topic.
-func (b *Broker) routePublishWithRequestResponse(topicName string, payload []byte, publishQoS byte, userProperties map[string][]byte, responseTopic string, correlationData []byte) {
+func (b *Broker) routePublishWithRequestResponse(topicName string, payload []byte, publishQoS byte, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) {
 	// Route to local subscribers
-	b.RouteToLocalSubscribersWithRequestResponse(topicName, payload, publishQoS, userProperties, responseTopic, correlationData)
+	b.RouteToLocalSubscribersWithFullProperties(topicName, payload, publishQoS, userProperties, responseTopic, correlationData, contentType)
 
 	// Route to remote subscribers if clustering is enabled.
 	if b.cluster != nil {
@@ -2710,9 +2713,14 @@ func (b *Broker) RouteToLocalSubscribersWithUserProperties(topicName string, pay
 	}
 }
 
-// RouteToLocalSubscribersWithRequestResponse delivers a message with request-response properties to all clients on the current node
-// that are subscribed to the given topic. It retrieves the list of subscribers
-// from the topic store and sends the message to each of their mailboxes.
+// RouteToLocalSubscribersWithRequestResponse is the backward-compatible form
+// without a Content Type property.
+func (b *Broker) RouteToLocalSubscribersWithRequestResponse(topicName string, payload []byte, publishQoS byte, userProperties map[string][]byte, responseTopic string, correlationData []byte) {
+	b.RouteToLocalSubscribersWithFullProperties(topicName, payload, publishQoS, userProperties, responseTopic, correlationData, "")
+}
+
+// RouteToLocalSubscribersWithFullProperties delivers a message with all
+// supported MQTT 5.0 properties to local subscribers of the topic.
 //
 // - topicName: The topic to which the message is published.
 // - payload: The message content.
@@ -2720,7 +2728,8 @@ func (b *Broker) RouteToLocalSubscribersWithUserProperties(topicName string, pay
 // - userProperties: MQTT 5.0 user-defined properties.
 // - responseTopic: MQTT 5.0 response topic for request-response pattern.
 // - correlationData: MQTT 5.0 correlation data for request-response pattern.
-func (b *Broker) RouteToLocalSubscribersWithRequestResponse(topicName string, payload []byte, publishQoS byte, userProperties map[string][]byte, responseTopic string, correlationData []byte) {
+// - contentType: MQTT 5.0 Content Type property (empty means absent).
+func (b *Broker) RouteToLocalSubscribersWithFullProperties(topicName string, payload []byte, publishQoS byte, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) {
 	// Process message through rule engine first
 	headers := make(map[string]string)
 	for k, v := range userProperties {
@@ -2782,6 +2791,7 @@ func (b *Broker) RouteToLocalSubscribersWithRequestResponse(topicName string, pa
 			UserProperties:  userProperties,
 			ResponseTopic:   responseTopic,
 			CorrelationData: correlationData,
+			ContentType:     contentType,
 		}
 		b.deliverToSubscriber(sub, msg)
 	}

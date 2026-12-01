@@ -185,6 +185,7 @@ func TestRoutePublishWithRequestResponse(t *testing.T) {
 		userProperties,
 		responseTopic,
 		correlationData,
+		"",
 	)
 
 	// Verify the message was routed correctly

@@ -49,6 +49,8 @@ type Publish struct {
 	ResponseTopic string
 	// CorrelationData contains MQTT 5.0 correlation data for request-response pattern
 	CorrelationData []byte
+	// ContentType contains the MQTT 5.0 Content Type property (identifier 0x03).
+	ContentType string
 	// PacketID is the MQTT packet identifier assigned for QoS 1/2 delivery.
 	// For QoS 0 it is 0. The broker assigns a per-subscriber PacketID before
 	// routing so that the client can acknowledge the message.
@@ -243,6 +245,9 @@ func (s *Session) Start(ctx context.Context, mb *actor.Mailbox) error {
 			if len(m.CorrelationData) > 0 {
 				pk.Properties.CorrelationData = m.CorrelationData
 			}
+			if m.ContentType != "" {
+				pk.Properties.ContentType = m.ContentType
+			}
 
 			// QoS 1 and QoS 2 require a packet ID for acknowledgments.
 			// The broker assigns a unique per-subscriber PacketID when routing
@@ -326,6 +331,15 @@ func (s *Session) encodePublishPacket(w io.Writer, pk *packets.Packet, qos byte)
 			propsBuf.WriteByte(0x23) // Topic Alias identifier
 			propsBuf.WriteByte(byte(pk.Properties.TopicAlias >> 8))
 			propsBuf.WriteByte(byte(pk.Properties.TopicAlias & 0xFF))
+		}
+
+		// Property: Content Type (0x03)
+		if pk.Properties.ContentType != "" {
+			propsBuf.WriteByte(0x03) // Content Type identifier
+			ctBytes := []byte(pk.Properties.ContentType)
+			propsBuf.WriteByte(byte(len(ctBytes) >> 8))
+			propsBuf.WriteByte(byte(len(ctBytes) & 0xFF))
+			propsBuf.Write(ctBytes)
 		}
 
 		// Property: Response Topic (0x08)
