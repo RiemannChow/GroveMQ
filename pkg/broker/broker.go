@@ -1077,9 +1077,12 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 	// and pk is nil) can still encode a correctly versioned DISCONNECT.
 	var negotiatedVersion byte = 4
 	for {
-		// Set read deadline based on keep-alive
+		// MQTT 3.1.1/5.0 allow the server to wait 1.5x the Keep Alive before
+		// treating the connection as dead. Using exactly keepAlive races with
+		// clients that PING at the same interval and causes spurious
+		// disconnects (reason code 0x8E) followed by reconnect loops.
 		if keepAlive > 0 {
-			conn.SetReadDeadline(time.Now().Add(keepAlive))
+			conn.SetReadDeadline(time.Now().Add(keepAlive * 3 / 2))
 		} else {
 			// If keep-alive is 0, disable deadline
 			conn.SetReadDeadline(time.Time{})
