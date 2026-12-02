@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/images/logo.png" alt="GroveMQ Logo" width="200" height="200">
+  <img src="assets/images/logo-dark.png" alt="GroveMQ Logo" width="200" height="200">
 </p>
 
 <h1 align="center">GroveMQ</h1>
