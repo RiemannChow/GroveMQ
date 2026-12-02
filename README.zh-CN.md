@@ -2,8 +2,6 @@
   <img src="assets/images/logo-dark.png" alt="GroveMQ Logo" width="200" height="200">
 </p>
 
-<h1 align="center">GroveMQ</h1>
-
 <p align="center">
   <strong>面向 AI、IoT、工业物联网与车联网场景打造，具备卓越扩展性与可靠性的 MQTT Broker。</strong>
 </p>

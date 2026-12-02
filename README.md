@@ -2,8 +2,6 @@
   <img src="assets/images/logo-dark.png" alt="GroveMQ Logo" width="200" height="200">
 </p>
 
-<h1 align="center">GroveMQ</h1>
-
 <p align="center">
   <strong>The MQTT broker built for unmatched scalability and reliability across AI, IoT, IIoT, and connected vehicles.</strong>
 </p>
