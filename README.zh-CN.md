@@ -32,6 +32,14 @@
 
 GroveMQ 是一款面向 AI、IoT、工业物联网（IIoT）与车联网场景打造的 MQTT Broker，以卓越的扩展性与可靠性为核心目标。项目使用 Go 编写，将轻量级 Actor 内核与持久会话、保留消息、共享订阅、TLS 与 ACL 安全机制、Prometheus 指标，以及基于 gRPC 路由和 Kubernetes 原生服务发现的分布式集群能力结合在一起。
 
+## 🏛️ 整体架构
+
+从单机到分布式集群、从消息路由到 Agent 协作，模块边界保持清晰。底层 Broker 不感知 Agent 语义；A2A 发现、任务、身份、流式与存储都作为独立适配组件挂载，默认关闭、零回归。
+
+![GroveMQ 五层架构草图](assets/images/architecture-layers.png)
+
+> 手绘源文件：[architecture-layers.svg](assets/images/architecture-layers.svg)
+
 ## 🌟 核心特性
 
 *   **MQTT v3.1.1 / v5.0 协议内核**：支持客户端连接（`CONNECT`）、主题订阅（`SUBSCRIBE`）、消息发布（`PUBLISH`）等核心能力，并支持 MQTT 5.0 属性与原因码。
@@ -41,6 +49,18 @@ GroveMQ 是一款面向 AI、IoT、工业物联网（IIoT）与车联网场景�
 *   **高性能节点间通信**：使用 gRPC 完成路由、状态同步与集群管理，通信高效且类型安全。
 *   **Prometheus 指标**：以 Prometheus 格式暴露连接数、Actor 重启次数等关键运维指标，便于监控告警。
 *   **A2A over MQTT（可选启用）**：面向跨框架 Agent 发现与任务交换的 broker 中立绑定。通过 `$a2a/v1/discovery/...` 保留主题发布 Agent Card，用 MQTT 5 属性承载协议语义，请求/状态/工件主题分离；提供兼容标准 A2A SDK 的 HTTP JSON-RPC 网关、流式事件、JWS/JWKS 验签、身份绑定、任务持久化与共享订阅工作池。默认关闭，零回归。详见 [A2A_OVER_MQTT_SPEC.md](docs/design/A2A_OVER_MQTT_SPEC.md) 与[官网 Agent 能力页](https://grovemq.riemann-chow.cn/agent.html)。
+
+### A2A over MQTT 怎么跑
+
+Agent 把自己作为一条 retained Card 发布到 `$a2a/v1/discovery/#`，调用方只要订阅这个主题，连接的一刻就拿到全量卡片——没有注册服务，也没有轮询。请求用 MQTT 5 的 `Response Topic` + `Correlation Data` 配对回程，状态与工件各走各的主题。
+
+![A2A over MQTT 发现与调用草图](assets/images/a2a-discovery.png)
+
+工作池靠一个 `$share` 订阅实现：多个 Worker 共享同一个过滤器，Broker 轮询投递，一个任务只会落到一个 Worker 手里，横向扩容不用改请求方。
+
+![共享订阅工作池草图](assets/images/shared-subscription-pool.png)
+
+> 手绘源文件：[a2a-discovery.svg](assets/images/a2a-discovery.svg) · [shared-subscription-pool.svg](assets/images/shared-subscription-pool.svg)
 
 ## 安全提示
 
@@ -89,6 +109,12 @@ GroveMQ 是一款面向 AI、IoT、工业物联网（IIoT）与车联网场景�
 ### 验证集群功能
 
 GroveMQ 支持分布式集群以实现高可用与负载分担，可在本地快速验证：
+
+节点之间通过 gRPC 交换路由与状态；在 Kubernetes 中用 headless service 自动组队，每个节点必须通告一个对等节点可回连的地址。
+
+![GroveMQ 分布式集群拓扑草图](assets/images/cluster-topology.png)
+
+> 手绘源文件：[cluster-topology.svg](assets/images/cluster-topology.svg)
 
 **快速启动 3 节点集群**：
 

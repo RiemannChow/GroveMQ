@@ -32,6 +32,14 @@
 
 GroveMQ is an MQTT broker built for unmatched scalability and reliability across AI, IoT, IIoT, and connected vehicles. Written in Go, it combines a lightweight, actor-based core with durable sessions, retained messages, shared subscriptions, TLS and ACL-based security, Prometheus metrics, and a distributed cluster with gRPC routing and Kubernetes-native discovery.
 
+## 🏛️ Architecture
+
+From a single node to a distributed cluster, from message routing to Agent collaboration, module boundaries stay crisp. The Broker core is unaware of Agent semantics: discovery, tasks, identity, streaming, and storage are mounted as independent adapters, disabled by default with zero regression.
+
+![GroveMQ five-layer architecture sketch](assets/images/architecture-layers.png)
+
+> Hand-drawn source: [architecture-layers.svg](assets/images/architecture-layers.svg)
+
 ## 🌟 Features
 
 *   **Core MQTT v3.1.1 / v5.0 Broker**: Supports essential MQTT functionalities, including client connections (`CONNECT`), topic subscriptions (`SUBSCRIBE`), and message publishing (`PUBLISH`), with MQTT 5.0 properties and reason codes.
@@ -41,6 +49,18 @@ GroveMQ is an MQTT broker built for unmatched scalability and reliability across
 *   **High-Performance Communication**: Utilizes gRPC for efficient and strongly-typed inter-node communication for routing, state synchronization, and cluster management.
 *   **Prometheus Metrics**: Exposes key operational metrics (e.g., connection counts, actor restarts) in a Prometheus-compatible format for easy monitoring.
 *   **A2A over MQTT (opt-in)**: A broker-neutral binding for cross-framework Agent discovery and task exchange. Retained Agent Cards on `$a2a/v1/discovery/...`, MQTT 5 properties for protocol semantics, request/status/artifact topic separation, HTTP JSON-RPC gateway for standard A2A SDKs, streaming, JWS/JWKS verification, identity binding, durable tasks and shared-subscription work pools. Disabled by default with zero regression. See [A2A_OVER_MQTT_SPEC.md](docs/design/A2A_OVER_MQTT_SPEC.md) and the [Agent capabilities page](https://grovemq.riemann-chow.cn/agent.html).
+
+### How A2A over MQTT runs
+
+An Agent publishes itself as a retained Card on `$a2a/v1/discovery/#`. Subscribers receive the full set of Cards the moment they connect — no registry service, no polling. Requests pair their replies through MQTT 5 `Response Topic` and `Correlation Data`, while status and artifacts travel on separate topics.
+
+![A2A over MQTT discovery and task flow sketch](assets/images/a2a-discovery.png)
+
+Work pools are a single `$share` subscription: multiple Workers share one filter, the Broker dispatches round-robin, and each task lands on exactly one Worker. Scaling out needs no change on the caller side.
+
+![Shared subscription work pool sketch](assets/images/shared-subscription-pool.png)
+
+> Hand-drawn sources: [a2a-discovery.svg](assets/images/a2a-discovery.svg) · [shared-subscription-pool.svg](assets/images/shared-subscription-pool.svg)
 
 ## Security note
 
@@ -89,6 +109,12 @@ Once connected, you can subscribe to topics and publish messages to test the bro
 ### Testing Cluster Functionality
 
 GroveMQ supports distributed clustering for high availability and cross-node message routing. Access-layer (L4 / MQTT 5 redirect) and forwarding-layer (shared-subscription single-target) load balancing are configurable; see `docs/design/LOAD_BALANCING.md`. You can test the cluster functionality locally:
+
+Nodes exchange routes and state over gRPC; on Kubernetes they form a cluster automatically via a headless service. Every node must advertise an address its peers can dial back.
+
+![GroveMQ distributed cluster topology sketch](assets/images/cluster-topology.png)
+
+> Hand-drawn source: [cluster-topology.svg](assets/images/cluster-topology.svg)
 
 **Quick Start - 3-Node Cluster**:
 

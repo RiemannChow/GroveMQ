@@ -116,6 +116,16 @@ func main() {
 	if envDashboardPort := os.Getenv("DASHBOARD_PORT"); envDashboardPort != "" {
 		cfg.Broker.DashboardPort = envDashboardPort
 	}
+	// WebSocket gateway port override: set an explicit port per node in local
+	// clusters (they share one config file), or "disabled"/"none" to turn the
+	// gateway off for a node.
+	if envWSPort := os.Getenv("GROVEMQ_WEBSOCKET_PORT"); envWSPort != "" {
+		if envWSPort == "disabled" || envWSPort == "none" {
+			cfg.Broker.WebSocketPort = ""
+		} else {
+			cfg.Broker.WebSocketPort = envWSPort
+		}
+	}
 
 	nodeID := cfg.Broker.NodeID
 	if nodeID == "" {

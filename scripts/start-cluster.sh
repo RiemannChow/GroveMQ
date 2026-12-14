@@ -34,6 +34,7 @@ MQTT_PORT=:1883 \
 GRPC_PORT=:8081 \
 METRICS_PORT=:8082 \
 DASHBOARD_PORT=:18083 \
+GROVEMQ_WEBSOCKET_PORT=:8087 \
 GROVEMQ_DATA_DIR=./data \
 NODE_ADVERTISE_ADDR=localhost:8081 \
 ./bin/grovemq > ./logs/node1.log 2>&1 &
@@ -50,6 +51,7 @@ MQTT_PORT=:1884 \
 GRPC_PORT=:8083 \
 METRICS_PORT=:8084 \
 DASHBOARD_PORT=:18084 \
+GROVEMQ_WEBSOCKET_PORT=:8088 \
 PEER_NODES=localhost:8081 \
 GROVEMQ_DATA_DIR=./data \
 NODE_ADVERTISE_ADDR=localhost:8083 \
@@ -67,6 +69,7 @@ MQTT_PORT=:1885 \
 GRPC_PORT=:8085 \
 METRICS_PORT=:8086 \
 DASHBOARD_PORT=:18085 \
+GROVEMQ_WEBSOCKET_PORT=:8089 \
 PEER_NODES=localhost:8081,localhost:8083 \
 GROVEMQ_DATA_DIR=./data \
 NODE_ADVERTISE_ADDR=localhost:8085 \
@@ -76,9 +79,9 @@ echo "Node3 started with PID: $NODE3_PID"
 
 echo ""
 echo "Cluster started successfully!"
-echo "Node1 PID: $NODE1_PID (MQTT: 1883, gRPC: 8081, Metrics: 8082, Dashboard: 18083)"
-echo "Node2 PID: $NODE2_PID (MQTT: 1884, gRPC: 8083, Metrics: 8084, Dashboard: 18084)"
-echo "Node3 PID: $NODE3_PID (MQTT: 1885, gRPC: 8085, Metrics: 8086, Dashboard: 18085)"
+echo "Node1 PID: $NODE1_PID (MQTT: 1883, gRPC: 8081, Metrics: 8082, Dashboard: 18083, WebSocket: 8087)"
+echo "Node2 PID: $NODE2_PID (MQTT: 1884, gRPC: 8083, Metrics: 8084, Dashboard: 18084, WebSocket: 8088)"
+echo "Node3 PID: $NODE3_PID (MQTT: 1885, gRPC: 8085, Metrics: 8086, Dashboard: 18085, WebSocket: 8089)"
 echo ""
 echo "Log files:"
 echo "  - ./logs/node1.log"
