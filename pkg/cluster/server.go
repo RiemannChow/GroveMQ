@@ -16,6 +16,7 @@ package cluster
 
 import (
 	"context"
+	"errors"
 	"log"
 
 	clusterpb "github.com/turtacn/grovemq/pkg/proto/cluster"
@@ -103,24 +104,42 @@ func (s *Server) ForwardPublish(ctx context.Context, req *clusterpb.PublishForwa
 	log.Printf("Received ForwardPublish request for topic '%s' from node %s (to=%s, qos=%d, groups=%v)", req.Topic, req.FromNode, req.ToNode, req.Qos, req.SharedGroups)
 	isRelay := req.ToNode != "" && req.ToNode != s.NodeID
 
+	if isRelay {
+		// Only the destination may acknowledge delivery. Require a direct
+		// second hop and retain the caller's deadline and message identifier.
+		s.manager.mu.RLock()
+		peer := s.manager.peers[req.ToNode]
+		s.manager.mu.RUnlock()
+		if peer == nil || req.ToNode == req.FromNode {
+			return nil, errors.New("no direct route to forward destination")
+		}
+		return peer.ForwardPublish(ctx, req)
+	}
 	pub := Publication{
 		Topic: req.Topic, Payload: req.Payload, QoS: byte(req.Qos), UserProperties: req.UserProperties,
 		ResponseTopic: req.ResponseTopic, CorrelationData: req.CorrelationData, ContentType: req.ContentType,
 	}
-	scoped := req.GroupsScoped || len(req.SharedGroups) > 0
-	if isRelay {
-		s.manager.forwardToNode(pub, req.ToNode, req.FromNode, req.SharedGroups, req.SelectorEpoch, scoped)
-	} else {
-		var groups map[string]bool
-		if scoped {
-			groups = make(map[string]bool, len(req.SharedGroups))
-			for _, g := range req.SharedGroups {
-				groups[g] = true
-			}
+	var groups map[string]bool
+	if req.GroupsScoped || len(req.SharedGroups) > 0 {
+		groups = make(map[string]bool, len(req.SharedGroups))
+		for _, group := range req.SharedGroups {
+			groups[group] = true
+		}
+	}
+	err := s.manager.outbox.accept(ctx, req.MessageId, func() error {
+		if s.manager.AcceptPublication != nil {
+			return s.manager.AcceptPublication(pub, groups)
+		}
+		if s.manager.LocalPublicationFunc == nil && s.manager.LocalPublishFunc == nil && s.manager.LocalSharedPublishFunc == nil {
+			return errors.New("no local delivery handler")
 		}
 		s.manager.deliverLocal(pub, groups)
+		return nil
+	})
+	if err != nil {
+		return nil, err
 	}
-	return &clusterpb.ForwardAck{Success: true}, nil
+	return &clusterpb.ForwardAck{MessageId: req.MessageId, Success: true}, nil
 }
 
 // ReplicateState is the gRPC handler for durable-state replication. It applies

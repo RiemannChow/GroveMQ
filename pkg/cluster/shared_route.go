@@ -1,10 +1,13 @@
 package cluster
 
 import (
+	"context"
+	"errors"
 	"log"
 	"sort"
 	"time"
 
+	pb "github.com/turtacn/grovemq/pkg/proto/cluster"
 	"github.com/turtacn/grovemq/pkg/topic"
 )
 
@@ -76,7 +79,7 @@ func (m *Manager) matchWithGroups(topicName string) Selection {
 // subscriptions keep fan-out; each shared group is delivered to exactly one
 // node. Node selection is a pure in-memory operation performed only at the
 // publishing node, after the route-table lock has been released.
-func (m *Manager) routeRemoteSingle(pub Publication) map[string]bool {
+func (m *Manager) routeRemoteSingle(pub Publication) (map[string]bool, error) {
 	topicName := pub.Topic
 	sel := m.matchWithGroups(topicName)
 
@@ -137,6 +140,7 @@ func (m *Manager) routeRemoteSingle(pub Publication) map[string]bool {
 	}
 	sort.Strings(nodeIDs)
 
+	var forwardErr error
 	local := make(map[string]bool)
 	for _, nodeID := range nodeIDs {
 		groups := plans[nodeID]
@@ -151,17 +155,43 @@ func (m *Manager) routeRemoteSingle(pub Publication) map[string]bool {
 		sort.Strings(groupList)
 		// Even when this node was selected for ordinary subscriptions only,
 		// do not let its local delivery pick an unassigned shared member.
-		m.forwardToNode(pub, nodeID, "", groupList, epoch, true)
+		forwardErr = errors.Join(forwardErr, m.forwardToNode(pub, nodeID, groupList, epoch, true))
 	}
-	return local
+	return local, forwardErr
 }
 
-// forwardToNode sends directly or through a relay, excluding the preceding hop.
-func (m *Manager) forwardToNode(pub Publication, nodeID, exclude string, groups []string, epoch uint64, scoped bool) {
+func (m *Manager) forwardToNode(pub Publication, nodeID string, groups []string, epoch uint64, scoped bool) error {
 	if nodeID == m.NodeID {
-		return
+		return nil
 	}
+	req := &pb.PublishForward{
+		Topic: pub.Topic, Payload: pub.Payload, Qos: int32(pub.QoS),
+		ResponseTopic: pub.ResponseTopic, CorrelationData: pub.CorrelationData,
+		ContentType: pub.ContentType, UserProperties: pub.UserProperties,
+		FromNode: m.NodeID, ToNode: nodeID, SharedGroups: groups, SelectorEpoch: epoch, GroupsScoped: scoped,
+	}
+	if pub.QoS > 0 {
+		return m.enqueueForward(req)
+	}
+	peer, direct := m.forwardPeer(nodeID, "")
+	if peer == nil {
+		log.Printf("No route to %s for QoS 0", nodeID)
+		return nil
+	}
+	if direct {
+		req.ToNode = ""
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(m.outbox.ctx, 3*time.Second)
+		defer cancel()
+		if _, err := peer.ForwardPublish(ctx, req); err != nil {
+			log.Printf("Best-effort forward: %v", err)
+		}
+	}()
+	return nil
+}
 
+func (m *Manager) forwardPeer(nodeID, exclude string) (*Client, bool) {
 	m.mu.RLock()
 	peer, ok := m.peers[nodeID]
 	var relay *Client
@@ -190,12 +220,9 @@ func (m *Manager) forwardToNode(pub Publication, nodeID, exclude string, groups 
 	m.mu.RUnlock()
 
 	if ok {
-		m.sendForward(peer, pub, "", groups, epoch, scoped)
-	} else if relay != nil {
-		m.sendForward(relay, pub, nodeID, groups, epoch, scoped)
-	} else {
-		log.Printf("Cannot forward publish for %s: no route to node %s", pub.Topic, nodeID)
+		return peer, true
 	}
+	return relay, false
 }
 
 // isCorePeerUnsafe is isCorePeer's lock-free read for callers already holding

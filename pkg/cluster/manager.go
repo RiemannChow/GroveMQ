@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/gob"
+	"errors"
 	"log"
 	"strings"
 	"sync"
@@ -70,9 +71,12 @@ type pendingRoute struct {
 // the distributed routing table, and provides methods for broadcasting and
 // forwarding messages to other nodes in the cluster.
 type Manager struct {
-	NodeID      string
-	NodeAddress string
-	peers       map[string]*Client
+	outbox *outbox
+	// AcceptPublication lets the destination reject a full local queue.
+	AcceptPublication func(Publication, map[string]bool) error
+	NodeID            string
+	NodeAddress       string
+	peers             map[string]*Client
 	// remoteRoutes maps a subscription filter to the set of node IDs that have
 	// subscribers for it. Keying by filter (rather than exact topic) lets the
 	// lookup perform MQTT wildcard matching, fixing cross-node wildcard routing.
@@ -134,6 +138,7 @@ func (m *Manager) SetStateStores(state storage.Store, retained messages.StorageB
 // - localPublishFunc: A callback function to publish messages to local subscribers.
 func NewManager(nodeID, nodeAddress string, localPublishFunc func(topic string, payload []byte, qos byte)) *Manager {
 	return &Manager{
+		outbox:            newOutbox(),
 		NodeID:            nodeID,
 		NodeAddress:       nodeAddress,
 		peers:             make(map[string]*Client),
@@ -371,16 +376,27 @@ func (m *Manager) RouteRemote(topic string, payload []byte, publishQoS byte) {
 // RoutePublication forwards to remote nodes and returns the groups to include
 // in the broker's single local delivery pass. nil means baseline fan-out.
 func (m *Manager) RoutePublication(pub Publication) map[string]bool {
+	groups, err := m.RouteChecked(pub)
+	if err != nil {
+		log.Printf("Cannot enqueue publication: %v", err)
+	}
+	return groups
+}
+
+// RouteChecked returns only after each reliable remote delivery has been
+// accepted by the originating node's outbox.
+func (m *Manager) RouteChecked(pub Publication) (map[string]bool, error) {
 	m.mu.RLock()
 	single := m.sharedRoutePolicy == "single"
 	m.mu.RUnlock()
 	if single {
 		return m.routeRemoteSingle(pub)
 	}
+	var err error
 	for _, nodeID := range m.MatchRemoteSubscribers(pub.Topic) {
-		m.forwardToNode(pub, nodeID, "", nil, 0, false)
+		err = errors.Join(err, m.forwardToNode(pub, nodeID, nil, 0, false))
 	}
-	return nil
+	return nil, err
 }
 
 func (m *Manager) deliverLocal(pub Publication, groups map[string]bool) {
@@ -610,34 +626,11 @@ func (m *Manager) replicateRoutes() {
 // Forwarding
 // ---------------------------------------------------------------------------
 
-// sendForward builds a fresh envelope for each destination. The publication
-// itself is immutable and may be shared by multiple peer writes.
-func (m *Manager) sendForward(peer *Client, pub Publication, toNode string, groups []string, epoch uint64, scoped bool) {
-	req := &clusterpb.PublishForward{
-		Topic: pub.Topic, Payload: pub.Payload, Qos: int32(pub.QoS),
-		ResponseTopic: pub.ResponseTopic, CorrelationData: pub.CorrelationData,
-		ContentType: pub.ContentType, UserProperties: pub.UserProperties,
-		FromNode: m.NodeID, ToNode: toNode, SharedGroups: groups, SelectorEpoch: epoch, GroupsScoped: scoped,
-	}
-	go func(c *Client) {
-		if _, err := c.ForwardPublish(context.Background(), req); err != nil {
-			log.Printf("Failed to forward publish: %v", err)
-		}
-	}(peer)
-}
-
-// ForwardPublish sends a PUBLISH message directly to a specific peer node. It is
-// used for direct (full-mesh) delivery where both nodes share a peer link.
+// ForwardPublish is the legacy point-to-point interface.
 func (m *Manager) ForwardPublish(topic string, payload []byte, nodeID string, qos byte) {
-	m.mu.RLock()
-	peer, ok := m.peers[nodeID]
-	m.mu.RUnlock()
-
-	if !ok {
-		log.Printf("Cannot forward publish: no peer client for node %s", nodeID)
-		return
+	if err := m.forwardToNode(Publication{Topic: topic, Payload: payload, QoS: qos}, nodeID, nil, 0, false); err != nil {
+		log.Printf("Forward publish: %v", err)
 	}
-	m.sendForward(peer, Publication{Topic: topic, Payload: payload, QoS: qos}, "", nil, 0, false)
 }
 
 // ---------------------------------------------------------------------------

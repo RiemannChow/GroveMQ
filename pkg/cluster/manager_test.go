@@ -80,6 +80,7 @@ func setupTestManager(t *testing.T, mockSrv *mockClusterServer) (*Manager, *bufc
 	t.Cleanup(func() { s.Stop() })
 
 	manager := NewManager("node-1", "localhost:8081", nil)
+	t.Cleanup(func() { manager.CloseForwarding() })
 
 	dialer := func(context.Context, string) (net.Conn, error) {
 		return lis.Dial()

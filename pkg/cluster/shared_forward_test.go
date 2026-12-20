@@ -34,7 +34,7 @@ func TestRouteRemoteSingleSharedGroupOnce(t *testing.T) {
 	mockSrv := &mockClusterServer{
 		ForwardPublishFunc: func(ctx context.Context, req *clusterpb.PublishForward) (*clusterpb.ForwardAck, error) {
 			ch <- req
-			return &clusterpb.ForwardAck{Success: true}, nil
+			return &clusterpb.ForwardAck{Success: true, MessageId: req.MessageId}, nil
 		},
 	}
 	m, _ := setupTestManager(t, mockSrv)
@@ -88,7 +88,7 @@ func TestRouteRemoteSingleFallsBackOnStaleLoad(t *testing.T) {
 	mockSrv := &mockClusterServer{
 		ForwardPublishFunc: func(ctx context.Context, req *clusterpb.PublishForward) (*clusterpb.ForwardAck, error) {
 			ch <- req
-			return &clusterpb.ForwardAck{Success: true}, nil
+			return &clusterpb.ForwardAck{Success: true, MessageId: req.MessageId}, nil
 		},
 	}
 	m, _ := setupTestManager(t, mockSrv)
@@ -118,7 +118,7 @@ func TestRouteRemoteDefaultFanoutUnchanged(t *testing.T) {
 	mockSrv := &mockClusterServer{
 		ForwardPublishFunc: func(ctx context.Context, req *clusterpb.PublishForward) (*clusterpb.ForwardAck, error) {
 			ch <- req
-			return &clusterpb.ForwardAck{Success: true}, nil
+			return &clusterpb.ForwardAck{Success: true, MessageId: req.MessageId}, nil
 		},
 	}
 	m, _ := setupTestManager(t, mockSrv)
@@ -143,7 +143,7 @@ func TestForwardPublicationPreservesPropertiesAndGroupSelection(t *testing.T) {
 	m, _ := setupTestManager(t, &mockClusterServer{
 		ForwardPublishFunc: func(_ context.Context, req *clusterpb.PublishForward) (*clusterpb.ForwardAck, error) {
 			ch <- req
-			return &clusterpb.ForwardAck{Success: true}, nil
+			return &clusterpb.ForwardAck{Success: true, MessageId: req.MessageId}, nil
 		},
 	})
 	m.AddPeer(context.Background(), "z", "bufnet")

@@ -366,6 +366,12 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 	if clusterMgr != nil {
 		// Set the callback for the cluster manager to publish locally,
 		// preserving the originating publish's QoS.
+		if dataDir != "" {
+			if err := clusterMgr.OpenForwardStore(dataDir); err != nil {
+				log.Fatalf("Cannot recover cluster outbox: %v", err)
+			}
+		}
+		clusterMgr.AcceptPublication = b.deliverPublication
 		clusterMgr.LocalPublicationFunc = func(pub cluster.Publication, groups map[string]bool) { b.deliverPublication(pub, groups) }
 		clusterMgr.LocalPublishFunc = b.RouteToLocalSubscribersWithQoS
 		clusterMgr.LocalSharedPublishFunc = b.RouteToLocalSharedSubscribers
@@ -2063,7 +2069,11 @@ func (b *Broker) routePublishWithRequestResponse(topicName string, payload []byt
 	}
 	var groups map[string]bool
 	if b.cluster != nil {
-		groups = b.cluster.RoutePublication(pub)
+		var err error
+		groups, err = b.cluster.RouteChecked(pub)
+		if err != nil {
+			return err
+		}
 	}
 	return b.deliverPublication(pub, groups)
 }
@@ -2626,6 +2636,12 @@ func (b *Broker) routeToConnectors(topicName string, payload []byte, qos byte, u
 // Close shuts down the broker and cleans up resources
 func (b *Broker) Close() error {
 	log.Printf("[INFO] Shutting down broker...")
+
+	if b.cluster != nil {
+		if err := b.cluster.CloseForwarding(); err != nil {
+			log.Printf("Close cluster outbox: %v", err)
+		}
+	}
 
 	// Close connector manager
 	if b.connectorManager != nil {
