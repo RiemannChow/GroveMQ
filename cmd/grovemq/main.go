@@ -177,6 +177,7 @@ func main() {
 
 	// --- Start Local Broker ---
 	b = broker.New(nodeID, clusterMgr)
+	defer b.Close()
 
 	// Load-balancing configuration (docs/design/LOAD_BALANCING.md). Every value
 	// can be overridden for container deploys; defaults ("off" / "fanout" /
