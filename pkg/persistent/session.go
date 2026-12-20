@@ -154,8 +154,10 @@ func DefaultConfig() *Config {
 
 // SessionManager manages persistent sessions for MQTT clients
 type SessionManager struct {
-	store  storage.Store
-	config *Config
+	journal     storage.SessionJournal
+	recoveryErr error
+	store       storage.Store
+	config      *Config
 
 	// Connected sessions and offline sessions eligible for queueing.
 	activeSessions sync.Map // map[string]*PersistentSession
@@ -220,7 +222,14 @@ func NewSessionManager(store storage.Store, config *Config) *SessionManager {
 	// The actual publisher will be set by the broker
 	sm.willManager = NewWillMessageManager(nil)
 
-	sm.restoreOfflineSessions()
+	sm.journal, _ = store.(storage.SessionJournal)
+	if wrapper, ok := store.(interface{ SessionJournal() storage.SessionJournal }); ok {
+		sm.journal = wrapper.SessionJournal()
+	}
+	if err := sm.restoreOfflineSessions(); err != nil {
+		sm.recoveryErr = err
+		return sm
+	}
 
 	// Start background routines
 	sm.startCleanupRoutine()
@@ -237,25 +246,35 @@ func (sm *SessionManager) SetWillMessagePublisher(publisher WillMessagePublisher
 
 // Rebuild the offline subscription index before the first publish. A live
 // connection from the previous process cannot still be connected locally.
-func (sm *SessionManager) restoreOfflineSessions() {
+func (sm *SessionManager) restoreOfflineSessions() error {
 	store, ok := sm.store.(interface {
 		ForEach(func(string, []byte) error) error
 	})
 	if !ok {
-		return
+		return nil
 	}
 	now := time.Now()
+	var sessions []*PersistentSession
 	err := store.ForEach(func(key string, raw []byte) error {
 		if !strings.HasPrefix(key, "session:") {
 			return nil
 		}
 		var ps PersistentSession
 		if err := json.Unmarshal(raw, &ps); err != nil || key != "session:"+ps.ClientID {
-			log.Printf("Skipping invalid stored session %q", key)
-			return nil
+			return fmt.Errorf("invalid stored session %q", key)
 		}
-		if ps.CleanSession || ps.expired(now) {
-			return nil
+		if !ps.CleanSession && !ps.expired(now) {
+			sessions = append(sessions, &ps)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	// End the enumeration's bbolt read transaction before opening a new one.
+	for _, ps := range sessions {
+		if err := sm.replay(ps); err != nil {
+			return fmt.Errorf("replay session %q: %w", ps.ClientID, err)
 		}
 		if ps.Connected {
 			ps.Connected = false
@@ -263,12 +282,11 @@ func (sm *SessionManager) restoreOfflineSessions() {
 			ps.WillMessage = nil
 			ps.dirty = true
 		}
-		sm.activeSessions.Store(ps.ClientID, &ps)
-		return nil
-	})
-	if err != nil {
-		log.Printf("Cannot restore offline sessions: %v", err)
 	}
+	for _, ps := range sessions {
+		sm.activeSessions.Store(ps.ClientID, ps)
+	}
+	return nil
 }
 
 func (ps *PersistentSession) expired(now time.Time) bool {
@@ -291,6 +309,9 @@ func (sm *SessionManager) CreateOrResumeSession(clientID string, cleanSession bo
 func (sm *SessionManager) OpenSession(clientID string, cleanStart bool, expiry time.Duration) (*PersistentSession, bool, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
+	if sm.recoveryErr != nil {
+		return nil, false, sm.recoveryErr
+	}
 	now := time.Now()
 	ps := sm.GetSession(clientID)
 	if ps == nil && !cleanStart {
@@ -306,6 +327,22 @@ func (sm *SessionManager) OpenSession(clientID string, cleanStart bool, expiry t
 		// flush cannot overwrite the new session with the old snapshot.
 		defer ps.mu.Unlock()
 		if !cleanStart && !ps.CleanSession && !ps.expired(now) {
+			if sm.journal != nil {
+				// Resumption starts a new expiry interval. Persist it even if
+				// the next operation only appends a delta.
+				if expiry == 0 {
+					if err := sm.deleteSession(clientID); err != nil {
+						return nil, false, err
+					}
+				} else {
+					oldTime, oldExpiry, oldConnected := ps.LastActivity, ps.ExpiryInterval, ps.Connected
+					ps.LastActivity, ps.ExpiryInterval, ps.Connected = now, expiry, true
+					if err := sm.saveSessionLocked(ps); err != nil {
+						ps.LastActivity, ps.ExpiryInterval, ps.Connected = oldTime, oldExpiry, oldConnected
+						return nil, false, err
+					}
+				}
+			}
 			ps.Connected = true
 			ps.LastActivity = now
 			// Leave time for the new mailbox to attach and replay outstanding
@@ -540,42 +577,27 @@ func (sm *SessionManager) QueueMessage(clientID, topic string, payload []byte, q
 		return nil
 	}
 
-	// Check queue size limit
-	if uint64(len(session.MessageQueue)) >= sm.config.MaxOfflineMessages {
-		// Remove oldest message to make room
-		session.MessageQueue = session.MessageQueue[1:]
-		log.Printf("[WARN] Offline message queue full for client %s, dropping oldest message", clientID)
+	return sm.enqueueLocked(session, &QueuedMessage{Topic: topic, Payload: payload, QoS: qos, Retain: retain}, true)
+}
+
+func (sm *SessionManager) enqueueLocked(ps *PersistentSession, msg *QueuedMessage, offline bool) error {
+	full := uint64(len(ps.MessageQueue)) >= sm.config.MaxOfflineMessages
+	if full && (!offline || len(ps.MessageQueue) == 0) {
+		return ErrBacklogFull
 	}
-
-	// Create queued message
-	msg := &QueuedMessage{
-		Topic:     topic,
-		Payload:   payload,
-		QoS:       qos,
-		Retain:    retain,
-		Timestamp: time.Now(),
+	msg.Timestamp = time.Now()
+	if d := sm.config.MessageExpiryInterval; d > 0 {
+		expiry := msg.Timestamp.Add(d)
+		msg.ExpiryTime = &expiry
 	}
-
-	// Set expiry time if configured
-	if sm.config.MessageExpiryInterval > 0 {
-		expiryTime := msg.Timestamp.Add(sm.config.MessageExpiryInterval)
-		msg.ExpiryTime = &expiryTime
+	if err := sm.appendChange(ps, sessionChange{Op: "enqueue", Queued: msg, ReplaceOldest: full}); err != nil {
+		return err
 	}
-
-	session.MessageQueue = append(session.MessageQueue, msg)
-
-	// Mark the session dirty instead of re-marshaling and persisting the whole
-	// session (queue up to MaxOfflineMessages entries) on EVERY queued publish.
-	// Re-marshaling per message is O(n) per message -> O(n^2) total, which
-	// stalls the broker under heavy offline load. The periodic flush routine
-	// (startFlushRoutine) persists dirty sessions once per interval. The
-	// in-memory store is a no-op on save anyway, so this is safe for both
-	// backends; the only trade-off is losing at most ~1s of queued offline
-	// messages on a crash (durable backend only -- the in-memory backend never
-	// survives a crash regardless).
-	session.dirty = true
-
-	log.Printf("[INFO] Queued offline message for client %s: topic=%s, queue_size=%d", clientID, topic, len(session.MessageQueue))
+	if full {
+		ps.popHead()
+	}
+	ps.MessageQueue = append(ps.MessageQueue, msg)
+	ps.dirty = true
 	return nil
 }
 
@@ -627,6 +649,9 @@ func (sm *SessionManager) StoreOutboundInflight(clientID string, msg *InflightMe
 		return fmt.Errorf("max inflight messages (%d) exceeded for client %s", sm.config.MaxInflightMessages, clientID)
 	}
 
+	if err := sm.appendChange(session, sessionChange{Op: "track", Inflight: msg}); err != nil {
+		return err
+	}
 	session.trackLocked(msg)
 	return nil
 }
@@ -651,22 +676,32 @@ func (session *PersistentSession) trackLocked(msg *InflightMessage) {
 // acknowledged it (PUBACK for QoS 1, PUBCOMP for QoS 2). PUBREC is handled
 // separately via MarkInflightPubrelSent. It is safe to call for unknown packet
 // IDs (duplicate/out-of-order acks are tolerated).
-func (sm *SessionManager) RemoveInflight(clientID string, packetID uint16, qos byte) {
+func (sm *SessionManager) RemoveInflight(clientID string, packetID uint16, qos byte) error {
 	value, exists := sm.activeSessions.Load(clientID)
 	if !exists {
-		return
+		return nil
 	}
 	session := value.(*PersistentSession)
 
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
+	if qos != 1 && qos != 2 {
+		return errors.New("invalid inflight qos")
+	}
+	if (qos == 1 && session.InflightQoS1[packetID] == nil) || (qos == 2 && session.InflightQoS2[packetID] == nil) {
+		return nil
+	}
+	if err := sm.appendChange(session, sessionChange{Op: "ack", ID: packetID, QoS: qos}); err != nil {
+		return err
+	}
 	if qos == 2 {
 		delete(session.InflightQoS2, packetID)
 	} else {
 		delete(session.InflightQoS1, packetID)
 	}
 	session.dirty = true
+	return nil
 }
 
 // CountInflight returns the number of outstanding QoS 1/2 messages awaiting
@@ -685,10 +720,10 @@ func (sm *SessionManager) CountInflight(clientID string) int {
 // MarkInflightPubrelSent records that the broker has sent PUBREL for a QoS 2
 // inflight message (in response to the client's PUBREC). Subsequent retries
 // resend PUBREL instead of the full PUBLISH.
-func (sm *SessionManager) MarkInflightPubrelSent(clientID string, packetID uint16) {
+func (sm *SessionManager) MarkInflightPubrelSent(clientID string, packetID uint16) error {
 	value, exists := sm.activeSessions.Load(clientID)
 	if !exists {
-		return
+		return nil
 	}
 	session := value.(*PersistentSession)
 
@@ -697,12 +732,16 @@ func (sm *SessionManager) MarkInflightPubrelSent(clientID string, packetID uint1
 
 	if msg, ok := session.InflightQoS2[packetID]; ok {
 		if !msg.PubrelSent {
+			if err := sm.appendChange(session, sessionChange{Op: "pubrel", ID: packetID}); err != nil {
+				return err
+			}
 			msg.RetryCount = 0
 		}
 		msg.PubrelSent = true
 		msg.Timestamp = time.Now()
 		session.dirty = true
 	}
+	return nil
 }
 
 // Close shuts down the session manager
@@ -789,6 +828,9 @@ func (sm *SessionManager) loadSession(clientID string) (*PersistentSession, erro
 		return nil, fmt.Errorf("failed to unmarshal session: %w", err)
 	}
 
+	if err := sm.replay(&session); err != nil {
+		return nil, err
+	}
 	return &session, nil
 }
 
@@ -831,10 +873,8 @@ func (sm *SessionManager) startRetryRoutine() {
 	log.Printf("[INFO] Started message retry routine with interval: %v", sm.config.RetryInterval)
 }
 
-// flushInterval controls how often dirty sessions are persisted. It bounds the
-// crash-durability window for offline queues / inflight state to ~1s while
-// avoiding the O(n^2) per-message re-marshaling that QueueMessage previously
-// performed.
+// Checkpoint committed journal entries once per interval. Each durable
+// queue or handshake transition has already been logged synchronously.
 const flushInterval = 1 * time.Second
 
 // startFlushRoutine periodically persists sessions that have been marked dirty

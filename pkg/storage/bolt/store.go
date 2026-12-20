@@ -104,6 +104,9 @@ func (s *BoltStore) Set(key string, value any) error {
 		if b == nil {
 			return storage.ErrNotFound
 		}
+		if err := clearSessionLog(tx, key); err != nil {
+			return err
+		}
 		return b.Put([]byte(key), buf.Bytes())
 	})
 }
@@ -114,6 +117,9 @@ func (s *BoltStore) Delete(key string) error {
 		b := tx.Bucket(bucket)
 		if b == nil {
 			return nil
+		}
+		if err := clearSessionLog(tx, key); err != nil {
+			return err
 		}
 		return b.Delete([]byte(key))
 	})

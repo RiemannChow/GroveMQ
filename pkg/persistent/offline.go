@@ -16,8 +16,8 @@
 package persistent
 
 import (
+	"errors"
 	"fmt"
-	"log"
 	"strings"
 	"sync"
 	"time"
@@ -100,9 +100,10 @@ func (omm *OfflineMessageManager) DeliverOfflineMessages(clientID string) error 
 		}
 		// Expiry cleanup may have removed this message during delivery.
 		if len(session.MessageQueue) > 0 && session.MessageQueue[0] == msg {
-			session.MessageQueue[0] = nil
-			session.MessageQueue = session.MessageQueue[1:]
-			session.dirty = true
+			if err := omm.sessionManager.appendChange(session, sessionChange{Op: "pop"}); err != nil {
+				return err
+			}
+			session.popHead()
 		}
 	}
 	session.MessageQueue = nil
@@ -114,53 +115,39 @@ func (omm *OfflineMessageManager) DeliverOfflineMessages(clientID string) error 
 
 // QueueMessageForOfflineClients queues a message for all matching offline clients
 func (omm *OfflineMessageManager) QueueMessageForOfflineClients(topic string, payload []byte, qos byte, retain bool, matcher TopicMatcher) error {
-	queuedCount := 0
+	return omm.QueuePublicationForOfflineClients(QueuedMessage{Topic: topic, Payload: payload, QoS: qos, Retain: retain}, matcher)
+}
 
-	omm.sessionManager.activeSessions.Range(func(key, value any) bool {
-		clientID := key.(string)
-		session := value.(*PersistentSession)
-		session.mu.RLock()
-
-		// Skip connected clients
-		if session.Connected {
-			session.mu.RUnlock()
+// QueuePublicationForOfflineClients snapshots the grant and appends the whole
+// MQTT publication while holding the same lock as session resumption.
+func (omm *OfflineMessageManager) QueuePublicationForOfflineClients(pub QueuedMessage, matcher TopicMatcher) error {
+	var queueErr error
+	sm := omm.sessionManager
+	sm.activeSessions.Range(func(_, value any) bool {
+		ps := value.(*PersistentSession)
+		ps.mu.Lock()
+		defer ps.mu.Unlock()
+		if ps.Connected || ps.CleanSession || ps.expired(time.Now()) || sm.GetSession(ps.ClientID) != ps {
 			return true
 		}
-
-		// Skip clean sessions
-		if session.CleanSession || session.expired(time.Now()) {
-			session.mu.RUnlock()
-			return true
-		}
-
-		// Check if client has matching subscription
-		hasMatchingSubscription := false
-		var granted byte
-		for subTopic, subQoS := range session.Subscriptions {
-			if matcher.Matches(topic, subTopic) {
-				hasMatchingSubscription = true
-				granted = max(granted, subQoS)
+		matched := false
+		var grant byte
+		for filter, qos := range ps.Subscriptions {
+			if matcher.Matches(pub.Topic, filter) {
+				matched = true
+				grant = max(grant, qos)
 			}
 		}
-
-		session.mu.RUnlock()
-
-		if hasMatchingSubscription {
-			if err := omm.sessionManager.QueueMessage(clientID, topic, payload, min(qos, granted), retain); err != nil {
-				log.Printf("[ERROR] Failed to queue message for offline client %s: %v", clientID, err)
-			} else {
-				queuedCount++
+		if matched {
+			copy := pub
+			copy.QoS = min(pub.QoS, grant)
+			if err := sm.enqueueLocked(ps, &copy, true); err != nil {
+				queueErr = errors.Join(queueErr, fmt.Errorf("queue for %s: %w", ps.ClientID, err))
 			}
 		}
-
 		return true
 	})
-
-	if queuedCount > 0 {
-		log.Printf("[INFO] Queued message for %d offline clients: topic=%s", queuedCount, topic)
-	}
-
-	return nil
+	return queueErr
 }
 
 // GetOfflineMessageStats returns statistics about offline messages

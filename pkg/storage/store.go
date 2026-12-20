@@ -138,3 +138,10 @@ func sortedKeys(m map[string][]byte) []string {
 	sort.Strings(keys)
 	return keys
 }
+
+// SessionJournal is optional. A backend providing it must checkpoint the
+// session snapshot and retire its log together in Set and Delete.
+type SessionJournal interface {
+	AppendSessionLog(key string, data []byte) error
+	ReplaySessionLog(key string, apply func([]byte) error) error
+}
