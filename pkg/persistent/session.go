@@ -93,13 +93,17 @@ type InflightMessage struct {
 
 // QueuedMessage represents an offline message waiting to be delivered
 type QueuedMessage struct {
-	Topic      string            `json:"topic"`
-	Payload    []byte            `json:"payload"`
-	QoS        byte              `json:"qos"`
-	Retain     bool              `json:"retain"`
-	Timestamp  time.Time         `json:"timestamp"`
-	ExpiryTime *time.Time        `json:"expiry_time,omitempty"`
-	Headers    map[string]string `json:"headers,omitempty"`
+	UserProperties  map[string][]byte `json:"user_properties,omitempty"`
+	ResponseTopic   string            `json:"response_topic,omitempty"`
+	CorrelationData []byte            `json:"correlation_data,omitempty"`
+	ContentType     string            `json:"content_type,omitempty"`
+	Topic           string            `json:"topic"`
+	Payload         []byte            `json:"payload"`
+	QoS             byte              `json:"qos"`
+	Retain          bool              `json:"retain"`
+	Timestamp       time.Time         `json:"timestamp"`
+	ExpiryTime      *time.Time        `json:"expiry_time,omitempty"`
+	Headers         map[string]string `json:"headers,omitempty"`
 }
 
 // WillMessage represents the last will and testament message
@@ -586,6 +590,10 @@ func (sm *SessionManager) NextPacketID(clientID string) (uint16, error) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
+	return session.nextIDLocked()
+}
+
+func (session *PersistentSession) nextIDLocked() (uint16, error) {
 	// Skip packet identifiers still in use in either outbound QoS flow.
 	for range 65535 {
 		session.PacketIDCounter++
@@ -597,7 +605,7 @@ func (sm *SessionManager) NextPacketID(clientID string) (uint16, error) {
 			return id, nil
 		}
 	}
-	return 0, fmt.Errorf("no available packet identifier for %s", clientID)
+	return 0, fmt.Errorf("no available packet identifier for %s", session.ClientID)
 }
 
 // StoreOutboundInflight records a QoS 1/2 message that has been handed to a
@@ -619,6 +627,11 @@ func (sm *SessionManager) StoreOutboundInflight(clientID string, msg *InflightMe
 		return fmt.Errorf("max inflight messages (%d) exceeded for client %s", sm.config.MaxInflightMessages, clientID)
 	}
 
+	session.trackLocked(msg)
+	return nil
+}
+
+func (session *PersistentSession) trackLocked(msg *InflightMessage) {
 	msg.Timestamp = time.Now()
 	if msg.QoS == 2 {
 		if session.InflightQoS2 == nil {
@@ -632,7 +645,6 @@ func (sm *SessionManager) StoreOutboundInflight(clientID string, msg *InflightMe
 		session.InflightQoS1[msg.PacketID] = msg
 	}
 	session.dirty = true
-	return nil
 }
 
 // RemoveInflight removes a QoS 1/2 inflight message once the client has

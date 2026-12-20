@@ -510,3 +510,52 @@ func TestOfflineReplayRetriesOnlyUnsentMessages(t *testing.T) {
 	require.False(t, ps.HasQueuedMessages())
 	assert.Equal(t, []string{"a", "b", "b", "c"}, attempts)
 }
+
+func TestOnlineBacklogBoundOrderingAndQoS2(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.MaxInflightMessages = 1
+	cfg.MaxOfflineMessages = 2
+	sm := NewSessionManager(storage.NewMemStore(), cfg)
+	defer sm.Close()
+	ps, err := sm.CreateOrResumeSession("slow", true, 0)
+	require.NoError(t, err)
+	var got []InflightMessage
+	send := func(m InflightMessage) bool { got = append(got, m); return true }
+	for _, v := range []string{"a", "b", "c"} {
+		require.NoError(t, sm.Schedule(ps, &QueuedMessage{Topic: v, QoS: 2, ResponseTopic: "response", CorrelationData: []byte(v), ContentType: "test", UserProperties: map[string][]byte{"k": []byte(v)}}, send))
+	}
+	require.ErrorIs(t, sm.Schedule(ps, &QueuedMessage{Topic: "d", QoS: 1}, send), ErrBacklogFull)
+	for i, v := range []string{"a", "b", "c"} {
+		require.Len(t, got, i+1)
+		m := got[i]
+		require.Equal(t, v, m.Topic)
+		require.Equal(t, []byte(v), m.UserProperties["k"])
+		require.Equal(t, []byte(v), m.CorrelationData)
+		require.Equal(t, "response", m.ResponseTopic)
+		require.Equal(t, "test", m.ContentType)
+		sm.MarkInflightPubrelSent("slow", m.PacketID)
+		require.NoError(t, sm.Schedule(ps, nil, send))
+		require.Len(t, got, i+1)
+		sm.RemoveInflight("slow", m.PacketID, 2)
+		require.NoError(t, sm.Schedule(ps, nil, send))
+	}
+	require.False(t, ps.HasQueuedMessages())
+	require.Zero(t, sm.CountInflight("slow"))
+}
+
+func TestFullMailboxDoesNotConsumeWindowOrLoseHead(t *testing.T) {
+	sm := createTestSessionManager(t)
+	defer sm.Close()
+	ps, err := sm.CreateOrResumeSession("r", false, time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, sm.Schedule(ps, &QueuedMessage{QoS: 1, Topic: "wait"}, func(InflightMessage) bool { return false }))
+	require.Zero(t, sm.CountInflight("r"))
+	require.True(t, ps.HasQueuedMessages())
+	var order []string
+	require.NoError(t, sm.Schedule(ps, &QueuedMessage{QoS: 1, Topic: "later"}, func(m InflightMessage) bool {
+		order = append(order, m.Topic)
+		return true
+	}))
+	require.Equal(t, []string{"wait", "later"}, order)
+	require.Equal(t, 2, sm.CountInflight("r"))
+}

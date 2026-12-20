@@ -23,6 +23,7 @@ import (
 
 	"github.com/turtacn/grovemq/pkg/actor"
 	"github.com/turtacn/grovemq/pkg/persistent"
+	"github.com/turtacn/grovemq/pkg/session"
 )
 
 // clientConn owns a single write deadline shared by control packets and
@@ -93,11 +94,20 @@ func (b *Broker) finishConnection(ctx context.Context, id string, mailbox *actor
 	}
 }
 
-func (b *Broker) drainOffline(ps *persistent.PersistentSession) {
+func (b *Broker) schedule(ps *persistent.PersistentSession, mb *actor.Mailbox, incoming *persistent.QueuedMessage) error {
+	return b.persistentSessionMgr.Schedule(ps, incoming, func(m persistent.InflightMessage) bool {
+		return mb.SendNoWait(session.Publish{
+			PacketID: m.PacketID, Topic: m.Topic, Payload: m.Payload, QoS: m.QoS, Retain: m.Retain,
+			UserProperties: m.UserProperties, ResponseTopic: m.ResponseTopic,
+			CorrelationData: m.CorrelationData, ContentType: m.ContentType,
+		})
+	})
+}
+
+func (b *Broker) drainPending(ps *persistent.PersistentSession, mb *actor.Mailbox) {
 	if ps.HasQueuedMessages() {
-		if err := b.offlineMessageMgr.DeliverOfflineMessages(ps.ClientID); err != nil {
-			// The next PUBACK/PUBCOMP will resume a drain paused by the inflight limit.
-			log.Printf("Offline delivery deferred for %s: %v", ps.ClientID, err)
+		if err := b.schedule(ps, mb, nil); err != nil {
+			log.Printf("Pending delivery for %s: %v", ps.ClientID, err)
 		}
 	}
 }
