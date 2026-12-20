@@ -79,6 +79,9 @@ type Manager struct {
 	remoteRoutes     map[string]map[string]struct{}
 	mu               sync.RWMutex
 	LocalPublishFunc func(topic string, payload []byte, qos byte)
+	// LocalPublicationFunc preserves MQTT 5 properties on the receiving node.
+	// A nil group set selects all groups, an empty set selects none.
+	LocalPublicationFunc func(Publication, map[string]bool)
 
 	// Load-balancing state (docs/design/LOAD_BALANCING.md). Wired at start-up;
 	// only selectorEpoch is mutated on the PUBLISH hot path.
@@ -345,23 +348,49 @@ func (m *Manager) CoreNodeIDs() []string {
 	return ids
 }
 
-// RouteRemote forwards a locally published message to every remote node that has
-// a matching subscription. When a target node is not a direct peer (e.g. a
-// Replicant publishing to another Replicant that only connects to Cores), the
-// message is relayed through a Core.
-func (m *Manager) RouteRemote(topic string, payload []byte, publishQoS byte) {
-	m.mu.RLock()
-	policy := m.sharedRoutePolicy
-	m.mu.RUnlock()
+// Publication carries MQTT properties through direct forwards and relays.
+// Its slices and map are immutable for the lifetime of the forward.
+type Publication struct {
+	Topic           string
+	Payload         []byte
+	QoS             byte
+	UserProperties  map[string][]byte
+	ResponseTopic   string
+	CorrelationData []byte
+	ContentType     string
+}
 
-	if policy == "single" {
-		m.routeRemoteSingle(topic, payload, publishQoS)
-		return
+// RouteRemote retains the original callback API for standalone cluster users.
+func (m *Manager) RouteRemote(topic string, payload []byte, publishQoS byte) {
+	pub := Publication{Topic: topic, Payload: payload, QoS: publishQoS}
+	if groups := m.RoutePublication(pub); len(groups) > 0 {
+		m.deliverLocal(pub, groups)
 	}
-	// Default "fanout" preserves the baseline behaviour byte-for-byte during
-	// rolling upgrades (design §3 G5).
-	for _, nodeID := range m.MatchRemoteSubscribers(topic) {
-		m.forwardToNode(topic, payload, nodeID, publishQoS)
+}
+
+// RoutePublication forwards to remote nodes and returns the groups to include
+// in the broker's single local delivery pass. nil means baseline fan-out.
+func (m *Manager) RoutePublication(pub Publication) map[string]bool {
+	m.mu.RLock()
+	single := m.sharedRoutePolicy == "single"
+	m.mu.RUnlock()
+	if single {
+		return m.routeRemoteSingle(pub)
+	}
+	for _, nodeID := range m.MatchRemoteSubscribers(pub.Topic) {
+		m.forwardToNode(pub, nodeID, "", nil, 0, false)
+	}
+	return nil
+}
+
+func (m *Manager) deliverLocal(pub Publication, groups map[string]bool) {
+	switch {
+	case m.LocalPublicationFunc != nil:
+		m.LocalPublicationFunc(pub, groups)
+	case groups != nil && m.LocalSharedPublishFunc != nil:
+		m.LocalSharedPublishFunc(pub.Topic, pub.Payload, pub.QoS, groups)
+	case m.LocalPublishFunc != nil:
+		m.LocalPublishFunc(pub.Topic, pub.Payload, pub.QoS)
 	}
 }
 
@@ -581,25 +610,14 @@ func (m *Manager) replicateRoutes() {
 // Forwarding
 // ---------------------------------------------------------------------------
 
-// sendForward sends a PublishForward to a specific peer client. When toNode is
-// empty the message is a direct delivery to that peer; when set, it is a relay
-// destined for toNode and the receiving node forwards it onward.
-func (m *Manager) sendForward(peer *Client, topic string, payload []byte, toNode string, qos byte) {
-	m.sendForwardEx(peer, topic, payload, toNode, qos, nil, 0)
-}
-
-// sendForwardEx is sendForward with group-scoped forwarding metadata. It is
-// used by the single-target shared-subscription path and must survive relay
-// hops (ToNode set) unchanged.
-func (m *Manager) sendForwardEx(peer *Client, topic string, payload []byte, toNode string, qos byte, sharedGroups []string, epoch uint64) {
+// sendForward builds a fresh envelope for each destination. The publication
+// itself is immutable and may be shared by multiple peer writes.
+func (m *Manager) sendForward(peer *Client, pub Publication, toNode string, groups []string, epoch uint64, scoped bool) {
 	req := &clusterpb.PublishForward{
-		Topic:         topic,
-		Payload:       payload,
-		FromNode:      m.NodeID,
-		ToNode:        toNode,
-		Qos:           int32(qos),
-		SharedGroups:  sharedGroups,
-		SelectorEpoch: epoch,
+		Topic: pub.Topic, Payload: pub.Payload, Qos: int32(pub.QoS),
+		ResponseTopic: pub.ResponseTopic, CorrelationData: pub.CorrelationData,
+		ContentType: pub.ContentType, UserProperties: pub.UserProperties,
+		FromNode: m.NodeID, ToNode: toNode, SharedGroups: groups, SelectorEpoch: epoch, GroupsScoped: scoped,
 	}
 	go func(c *Client) {
 		if _, err := c.ForwardPublish(context.Background(), req); err != nil {
@@ -619,19 +637,7 @@ func (m *Manager) ForwardPublish(topic string, payload []byte, nodeID string, qo
 		log.Printf("Cannot forward publish: no peer client for node %s", nodeID)
 		return
 	}
-	m.sendForward(peer, topic, payload, "", qos)
-}
-
-// forwardToNode delivers a publish to nodeID. If nodeID is a direct peer it is a
-// direct delivery; otherwise the message is relayed through a Core (or any peer)
-// towards nodeID. exclude names a node that must not be used as a relay (to
-// prevent loops). qos is the originating publish's QoS, preserved end-to-end.
-func (m *Manager) forwardToNode(topic string, payload []byte, nodeID string, qos byte) {
-	m.forwardToNodeFrom(topic, payload, nodeID, "", qos)
-}
-
-func (m *Manager) forwardToNodeFrom(topic string, payload []byte, nodeID, exclude string, qos byte) {
-	m.forwardToNodeFromEx(topic, payload, nodeID, exclude, qos, nil, 0)
+	m.sendForward(peer, Publication{Topic: topic, Payload: payload, QoS: qos}, "", nil, 0, false)
 }
 
 // ---------------------------------------------------------------------------

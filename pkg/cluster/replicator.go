@@ -45,6 +45,16 @@ func NewReplicatingStore(inner storage.Store, kind string, put func(kind, key st
 // Get delegates to the wrapped store.
 func (r *ReplicatingStore) Get(key string) (any, error) { return r.inner.Get(key) }
 
+// ForEach exposes local durable entries during session recovery. Reads do not replicate.
+func (r *ReplicatingStore) ForEach(fn func(string, []byte) error) error {
+	if store, ok := r.inner.(interface {
+		ForEach(func(string, []byte) error) error
+	}); ok {
+		return store.ForEach(fn)
+	}
+	return nil
+}
+
 // Set writes locally and replicates the entry to peers.
 func (r *ReplicatingStore) Set(key string, value any) error {
 	if err := r.inner.Set(key, value); err != nil {

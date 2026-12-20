@@ -247,10 +247,11 @@ func (s *Store) getSharedSubscribersForTopic(topic string) []*Subscription {
 // addOrUpdateSubscription ensures a mailbox is only subscribed once for a given topic.
 // If the mailbox already exists, its QoS is updated; otherwise it is appended.
 func (s *Store) addOrUpdateSubscription(subs []*Subscription, clientID string, mailbox *actor.Mailbox, qos byte) []*Subscription {
-	for _, existing := range subs {
+	for i, existing := range subs {
 		if existing.Mailbox == mailbox {
-			existing.QoS = qos
-			existing.ClientID = clientID
+			// Published subscriptions are immutable, including snapshots held by
+			// routers after the read lock has been released.
+			subs[i] = &Subscription{ClientID: clientID, Mailbox: mailbox, QoS: qos}
 			return subs
 		}
 	}
@@ -260,6 +261,17 @@ func (s *Store) addOrUpdateSubscription(subs []*Subscription, clientID string, m
 		Mailbox:  mailbox,
 		QoS:      qos,
 	})
+}
+
+// HasFilter checks exact membership without consuming a shared round-robin turn.
+func (s *Store) HasFilter(filter string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if key, ok := strings.CutPrefix(filter, "$share/"); ok {
+		group := s.sharedSubscriptions[key]
+		return group != nil && len(group.Mailboxes) > 0
+	}
+	return len(s.subscriptions[filter]) > 0
 }
 
 // RemoveAllSubscriptions removes every subscription entry associated with the given mailbox.
@@ -311,6 +323,7 @@ func (s *Store) RemoveAllSubscriptions(mailbox *actor.Mailbox) []string {
 		}
 
 		if removedFromShared {
+			removedTopics = append(removedTopics, "$share/"+groupKey)
 			if len(updated) > 0 {
 				sharedSub.Mailboxes = updated
 				// Selection is modulo len(Mailboxes); no cursor clamping needed.

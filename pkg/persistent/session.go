@@ -19,8 +19,12 @@ package persistent
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"maps"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -49,6 +53,9 @@ type PersistentSession struct {
 	InflightQoS1 map[uint16]*InflightMessage `json:"inflight_qos1"`
 	InflightQoS2 map[uint16]*InflightMessage `json:"inflight_qos2"`
 
+	// The inbound and outbound QoS 2 packet ID spaces are independent.
+	InboundQoS2 map[uint16]bool `json:"inbound_qos2,omitempty"`
+
 	// Offline message queue
 	MessageQueue []*QueuedMessage `json:"message_queue"`
 
@@ -56,7 +63,8 @@ type PersistentSession struct {
 	WillMessage *WillMessage `json:"will_message,omitempty"`
 
 	// Synchronization
-	mu sync.RWMutex `json:"-"`
+	mu       sync.RWMutex `json:"-"`
+	replayMu sync.Mutex
 
 	// dirty indicates the session has unsaved changes (offline queue, inflight,
 	// etc.) that the periodic flush routine should persist. It is not serialized.
@@ -65,14 +73,18 @@ type PersistentSession struct {
 
 // InflightMessage represents a message waiting for acknowledgment
 type InflightMessage struct {
-	PacketID   uint16            `json:"packet_id"`
-	Topic      string            `json:"topic"`
-	Payload    []byte            `json:"payload"`
-	QoS        byte              `json:"qos"`
-	Retain     bool              `json:"retain"`
-	Timestamp  time.Time         `json:"timestamp"`
-	RetryCount int               `json:"retry_count"`
-	Headers    map[string]string `json:"headers,omitempty"`
+	PacketID        uint16            `json:"packet_id"`
+	Topic           string            `json:"topic"`
+	Payload         []byte            `json:"payload"`
+	QoS             byte              `json:"qos"`
+	Retain          bool              `json:"retain"`
+	Timestamp       time.Time         `json:"timestamp"`
+	RetryCount      int               `json:"retry_count"`
+	Headers         map[string]string `json:"headers,omitempty"`
+	UserProperties  map[string][]byte `json:"user_properties,omitempty"`
+	ResponseTopic   string            `json:"response_topic,omitempty"`
+	CorrelationData []byte            `json:"correlation_data,omitempty"`
+	ContentType     string            `json:"content_type,omitempty"`
 	// PubrelSent is set once the broker has sent PUBREL for a QoS 2 message
 	// (after the client's PUBREC). It lets the retry path resend PUBREL rather
 	// than the full PUBLISH on subsequent retries.
@@ -141,7 +153,7 @@ type SessionManager struct {
 	store  storage.Store
 	config *Config
 
-	// Active sessions (connected clients)
+	// Connected sessions and offline sessions eligible for queueing.
 	activeSessions sync.Map // map[string]*PersistentSession
 
 	// Will message management
@@ -159,7 +171,7 @@ type SessionManager struct {
 	// retryCallback is invoked to redeliver an unacknowledged QoS 1/2 message to
 	// its subscriber. It is injected by the broker (which owns the session
 	// mailboxes) and may be nil if no broker is wired up.
-	retryCallback func(clientID, topic string, payload []byte, qos byte, retain bool, packetID uint16) error
+	retryCallback func(string, InflightMessage) error
 	retryMu       sync.RWMutex
 
 	mu sync.RWMutex
@@ -169,6 +181,18 @@ type SessionManager struct {
 // It must be set before the retry routine begins delivering (the broker sets it
 // immediately after NewSessionManager).
 func (sm *SessionManager) SetRetryCallback(cb func(clientID, topic string, payload []byte, qos byte, retain bool, packetID uint16) error) {
+	if cb == nil {
+		sm.SetInflightRetryCallback(nil)
+		return
+	}
+	sm.SetInflightRetryCallback(func(id string, msg InflightMessage) error {
+		return cb(id, msg.Topic, msg.Payload, msg.QoS, msg.Retain, msg.PacketID)
+	})
+}
+
+// SetInflightRetryCallback provides the handshake phase and MQTT properties
+// along with the original identifier for outbound retransmissions.
+func (sm *SessionManager) SetInflightRetryCallback(cb func(string, InflightMessage) error) {
 	sm.retryMu.Lock()
 	defer sm.retryMu.Unlock()
 	sm.retryCallback = cb
@@ -192,6 +216,8 @@ func NewSessionManager(store storage.Store, config *Config) *SessionManager {
 	// The actual publisher will be set by the broker
 	sm.willManager = NewWillMessageManager(nil)
 
+	sm.restoreOfflineSessions()
+
 	// Start background routines
 	sm.startCleanupRoutine()
 	sm.startRetryRoutine()
@@ -205,100 +231,163 @@ func (sm *SessionManager) SetWillMessagePublisher(publisher WillMessagePublisher
 	sm.willManager.publisher = publisher
 }
 
-// CreateOrResumeSession creates a new session or resumes an existing persistent session
-func (sm *SessionManager) CreateOrResumeSession(clientID string, cleanSession bool, expiryInterval time.Duration) (*PersistentSession, error) {
-
+// Rebuild the offline subscription index before the first publish. A live
+// connection from the previous process cannot still be connected locally.
+func (sm *SessionManager) restoreOfflineSessions() {
+	store, ok := sm.store.(interface {
+		ForEach(func(string, []byte) error) error
+	})
+	if !ok {
+		return
+	}
 	now := time.Now()
-
-	// Check if session already exists in active sessions
-	if existing, exists := sm.activeSessions.Load(clientID); exists {
-		activeSession := existing.(*PersistentSession)
-		activeSession.mu.Lock()
-		activeSession.Connected = true
-		activeSession.LastActivity = now
-		if cleanSession {
-			// Clean session requested, clear all state and update clean session flag
-			activeSession.CleanSession = true
-			activeSession.Subscriptions = make(map[string]byte)
-			activeSession.MessageQueue = nil
-			activeSession.InflightQoS1 = make(map[uint16]*InflightMessage)
-			activeSession.InflightQoS2 = make(map[uint16]*InflightMessage)
-			activeSession.WillMessage = nil
+	err := store.ForEach(func(key string, raw []byte) error {
+		if !strings.HasPrefix(key, "session:") {
+			return nil
 		}
-		activeSession.mu.Unlock()
-
-		log.Printf("[INFO] Resumed active session for client %s (cleanSession: %t)", clientID, cleanSession)
-		return activeSession, nil
+		var ps PersistentSession
+		if err := json.Unmarshal(raw, &ps); err != nil || key != "session:"+ps.ClientID {
+			log.Printf("Skipping invalid stored session %q", key)
+			return nil
+		}
+		if ps.CleanSession || ps.expired(now) {
+			return nil
+		}
+		if ps.Connected {
+			ps.Connected = false
+			ps.LastActivity = now
+			ps.WillMessage = nil
+			ps.dirty = true
+		}
+		sm.activeSessions.Store(ps.ClientID, &ps)
+		return nil
+	})
+	if err != nil {
+		log.Printf("Cannot restore offline sessions: %v", err)
 	}
+}
 
-	// Try to load persistent session from storage
-	if !cleanSession {
-		if session, err := sm.loadSession(clientID); err == nil {
-			// Resume existing persistent session
-			session.Connected = true
-			session.LastActivity = now
-			if expiryInterval > 0 {
-				session.ExpiryInterval = expiryInterval
+func (ps *PersistentSession) expired(now time.Time) bool {
+	return !ps.Connected && now.Sub(ps.LastActivity) >= ps.ExpiryInterval
+}
+
+// CreateOrResumeSession preserves the MQTT 3 clean-session API.
+func (sm *SessionManager) CreateOrResumeSession(clientID string, cleanSession bool, expiry time.Duration) (*PersistentSession, error) {
+	if cleanSession {
+		expiry = 0
+	} else if expiry == 0 {
+		expiry = sm.config.DefaultSessionExpiry
+	}
+	ps, _, err := sm.OpenSession(clientID, cleanSession, expiry)
+	return ps, err
+}
+
+// OpenSession returns Session Present from the operation selecting the session.
+// Clean Start discards old state. Expiry controls the next disconnect.
+func (sm *SessionManager) OpenSession(clientID string, cleanStart bool, expiry time.Duration) (*PersistentSession, bool, error) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	now := time.Now()
+	ps := sm.GetSession(clientID)
+	if ps == nil && !cleanStart {
+		var err error
+		ps, err = sm.loadSession(clientID)
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return nil, false, err
+		}
+	}
+	if ps != nil {
+		ps.mu.Lock()
+		// Keep the old state locked through replacement so a concurrent
+		// flush cannot overwrite the new session with the old snapshot.
+		defer ps.mu.Unlock()
+		if !cleanStart && !ps.CleanSession && !ps.expired(now) {
+			ps.Connected = true
+			ps.LastActivity = now
+			// Leave time for the new mailbox to attach and replay outstanding
+			// packets before the periodic retry worker considers them.
+			for _, entries := range []map[uint16]*InflightMessage{ps.InflightQoS1, ps.InflightQoS2} {
+				for _, m := range entries {
+					m.Timestamp = now
+					m.RetryCount = 0
+				}
 			}
-
-			sm.activeSessions.Store(clientID, session)
-			log.Printf("[INFO] Resumed persistent session for client %s (offline messages: %d, subscriptions: %d)",
-				clientID, len(session.MessageQueue), len(session.Subscriptions))
-			return session, nil
+			ps.ExpiryInterval = expiry
+			ps.CleanSession = expiry == 0
+			if ps.Subscriptions == nil {
+				ps.Subscriptions = make(map[string]byte)
+			}
+			sm.activeSessions.Store(clientID, ps)
+			return ps, true, nil
 		}
 	}
-
-	// Create new session
-	session := &PersistentSession{
-		ClientID:        clientID,
-		CleanSession:    cleanSession,
-		Connected:       true,
-		CreatedAt:       now,
-		LastActivity:    now,
-		ExpiryInterval:  expiryInterval,
-		Subscriptions:   make(map[string]byte),
-		PacketIDCounter: 0,
-		InflightQoS1:    make(map[uint16]*InflightMessage),
-		InflightQoS2:    make(map[uint16]*InflightMessage),
-		MessageQueue:    nil,
-	}
-
-	if session.ExpiryInterval == 0 {
-		session.ExpiryInterval = sm.config.DefaultSessionExpiry
-	}
-	if expiryInterval > 0 {
-		session.ExpiryInterval = expiryInterval
-	}
-
-	if existing, loaded := sm.activeSessions.LoadOrStore(clientID, session); loaded {
-		// Another goroutine created the session concurrently. Reuse the existing one.
-		activeSession := existing.(*PersistentSession)
-		activeSession.mu.Lock()
-		activeSession.Connected = true
-		activeSession.LastActivity = now
-		if cleanSession {
-			activeSession.CleanSession = true
-			activeSession.Subscriptions = make(map[string]byte)
-			activeSession.MessageQueue = nil
-			activeSession.InflightQoS1 = make(map[uint16]*InflightMessage)
-			activeSession.InflightQoS2 = make(map[uint16]*InflightMessage)
-			activeSession.WillMessage = nil
-		}
-		activeSession.mu.Unlock()
-
-		log.Printf("[INFO] Resumed active session for client %s (cleanSession: %t)", clientID, cleanSession)
-		return activeSession, nil
-	}
-
-	// Save to persistent storage if not clean session
-	if !cleanSession {
-		if err := sm.saveSession(session); err != nil {
-			log.Printf("[ERROR] Failed to save new persistent session for %s: %v", clientID, err)
+	if ps != nil && expiry == 0 {
+		if err := sm.deleteSession(clientID); err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return nil, false, err
 		}
 	}
+	ps = &PersistentSession{
+		ClientID: clientID, CleanSession: expiry == 0, Connected: true,
+		CreatedAt: now, LastActivity: now, ExpiryInterval: expiry,
+		Subscriptions: make(map[string]byte),
+		InflightQoS1:  make(map[uint16]*InflightMessage),
+		InflightQoS2:  make(map[uint16]*InflightMessage),
+	}
+	if !ps.CleanSession {
+		if err := sm.saveSession(ps); err != nil {
+			return nil, false, err
+		}
+	}
+	sm.activeSessions.Store(clientID, ps)
+	return ps, false, nil
+}
 
-	log.Printf("[INFO] Created new session for client %s (cleanSession: %t)", clientID, cleanSession)
-	return session, nil
+// SubscriptionsSnapshot returns a stable copy for connection restore and admin reads.
+func (ps *PersistentSession) SubscriptionsSnapshot() map[string]byte {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return maps.Clone(ps.Subscriptions)
+}
+
+func (ps *PersistentSession) SubscriptionCount() int {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return len(ps.Subscriptions)
+}
+
+func (ps *PersistentSession) HasQueuedMessages() bool {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return len(ps.MessageQueue) > 0
+}
+
+// HasInboundQoS2 is checked before invoking publish hooks. A client has
+// one packet reader, including during connection takeover.
+func (ps *PersistentSession) HasInboundQoS2(id uint16) bool {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return ps.InboundQoS2[id]
+}
+
+// SetInboundQoS2 persists the receiver handshake before PUBREC or PUBCOMP.
+func (sm *SessionManager) SetInboundQoS2(ps *PersistentSession, id uint16, pending bool) error {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	if ps.InboundQoS2[id] == pending {
+		return nil
+	}
+	if pending {
+		if ps.InboundQoS2 == nil {
+			ps.InboundQoS2 = make(map[uint16]bool)
+		}
+		ps.InboundQoS2[id] = true
+	} else {
+		delete(ps.InboundQoS2, id)
+	}
+	if !ps.CleanSession {
+		return sm.saveSessionLocked(ps)
+	}
+	return nil
 }
 
 // DisconnectSession marks a session as disconnected and handles will message
@@ -310,43 +399,26 @@ func (sm *SessionManager) DisconnectSession(clientID string, graceful bool) erro
 	session := value.(*PersistentSession)
 
 	session.mu.Lock()
-	defer session.mu.Unlock()
-
 	session.Connected = false
 	session.LastActivity = time.Now()
-
-	// Handle will message if disconnection was not graceful
-	if !graceful && session.WillMessage != nil {
-		log.Printf("[INFO] Triggering will message for client %s due to abnormal disconnection", clientID)
-
-		// Publish will message using the will manager
-		ctx := context.Background()
-		if err := sm.willManager.PublishWillMessage(ctx, session.WillMessage, clientID); err != nil {
-			log.Printf("[ERROR] Failed to publish will message for client %s: %v", clientID, err)
-		}
-	} else if graceful {
-		// Cancel any scheduled will messages for graceful disconnection
-		sm.willManager.CancelWillMessage(clientID)
-		log.Printf("[INFO] Cancelled scheduled will messages for client %s (graceful disconnect)", clientID)
-	}
-
-	// Clear will message after disconnection (graceful or after publishing)
+	will := session.WillMessage
 	session.WillMessage = nil
-
-	// If clean session, remove from active sessions and storage
+	var err error
 	if session.CleanSession {
-		sm.activeSessions.Delete(clientID)
-		sm.deleteSession(clientID)
-		log.Printf("[INFO] Removed clean session for client %s", clientID)
+		sm.activeSessions.CompareAndDelete(clientID, session)
+		err = sm.deleteSession(clientID)
 	} else {
-		// Save persistent session state (session.mu is held by this function).
-		if err := sm.saveSessionLocked(session); err != nil {
-			log.Printf("[ERROR] Failed to save session state for %s: %v", clientID, err)
-		}
-		log.Printf("[INFO] Saved persistent session for client %s (offline messages: %d)", clientID, len(session.MessageQueue))
+		err = sm.saveSessionLocked(session)
 	}
+	session.mu.Unlock()
 
-	return nil
+	// A will can route back into this session or scan offline subscriptions.
+	if graceful {
+		sm.willManager.CancelWillMessage(clientID)
+	} else if will != nil {
+		err = errors.Join(err, sm.willManager.PublishWillMessage(context.Background(), will, clientID))
+	}
+	return err
 }
 
 // GetSession returns the active session for clientID, or nil if there is none.
@@ -357,11 +429,14 @@ func (sm *SessionManager) GetSession(clientID string) *PersistentSession {
 	return nil
 }
 
-// ForEachSession invokes fn for every active session (connected or persisted).
+// ForEachSession invokes a read-only callback under each session read lock.
+// The callback must not re-enter session methods.
 func (sm *SessionManager) ForEachSession(fn func(*PersistentSession)) {
 	sm.activeSessions.Range(func(_, v interface{}) bool {
 		if ps, ok := v.(*PersistentSession); ok {
+			ps.mu.RLock()
 			fn(ps)
+			ps.mu.RUnlock()
 		}
 		return true
 	})
@@ -511,13 +586,18 @@ func (sm *SessionManager) NextPacketID(clientID string) (uint16, error) {
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
-	// Increment packet ID (skip 0)
-	session.PacketIDCounter++
-	if session.PacketIDCounter == 0 {
-		session.PacketIDCounter = 1
+	// Skip packet identifiers still in use in either outbound QoS flow.
+	for range 65535 {
+		session.PacketIDCounter++
+		if session.PacketIDCounter == 0 {
+			session.PacketIDCounter = 1
+		}
+		id := session.PacketIDCounter
+		if session.InflightQoS1[id] == nil && session.InflightQoS2[id] == nil {
+			return id, nil
+		}
 	}
-
-	return session.PacketIDCounter, nil
+	return 0, fmt.Errorf("no available packet identifier for %s", clientID)
 }
 
 // StoreOutboundInflight records a QoS 1/2 message that has been handed to a
@@ -604,6 +684,9 @@ func (sm *SessionManager) MarkInflightPubrelSent(clientID string, packetID uint1
 	defer session.mu.Unlock()
 
 	if msg, ok := session.InflightQoS2[packetID]; ok {
+		if !msg.PubrelSent {
+			msg.RetryCount = 0
+		}
 		msg.PubrelSent = true
 		msg.Timestamp = time.Now()
 		session.dirty = true
@@ -686,7 +769,11 @@ func (sm *SessionManager) loadSession(clientID string) (*PersistentSession, erro
 	}
 
 	var session PersistentSession
-	if err := json.Unmarshal(data.([]byte), &session); err != nil {
+	raw, ok := data.([]byte)
+	if !ok {
+		return nil, fmt.Errorf("invalid session value for %s", clientID)
+	}
+	if err := json.Unmarshal(raw, &session); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal session: %w", err)
 	}
 
@@ -759,33 +846,26 @@ func (sm *SessionManager) startFlushRoutine() {
 	log.Printf("[INFO] Started session flush routine with interval: %v", flushInterval)
 }
 
-// flushDirtySessions persists every session flagged dirty, then clears the flag.
-// Marshaling is done under the session lock to avoid racing with concurrent
-// modifications; the (potentially slow) store write happens outside the lock.
-// The in-memory store is a no-op on Set, so this is effectively free there.
+// Serialize writes with disconnect and handshake updates so an older snapshot
+// cannot overwrite a later PUBREL or resurrect a discarded session.
 func (sm *SessionManager) flushDirtySessions() {
-	sm.activeSessions.Range(func(_, value any) bool {
+	sm.activeSessions.Range(func(key, value any) bool {
 		session := value.(*PersistentSession)
+		// During a replay the head may already be in inflight but not
+		// yet removed from the queue. Avoid persisting both copies.
+		if !session.replayMu.TryLock() {
+			return true
+		}
+		defer session.replayMu.Unlock()
 		session.mu.Lock()
-		if !session.dirty {
-			session.mu.Unlock()
+		defer session.mu.Unlock()
+		if !session.dirty || session.CleanSession || sm.GetSession(key.(string)) != session {
 			return true
 		}
-		session.dirty = false
-		data, mErr := json.Marshal(session)
-		session.mu.Unlock()
-		if mErr != nil {
-			log.Printf("[ERROR] Failed to marshal session %s: %v", session.ClientID, mErr)
-			session.mu.Lock()
-			session.dirty = true
-			session.mu.Unlock()
-			return true
-		}
-		if err := sm.store.Set(fmt.Sprintf("session:%s", session.ClientID), data); err != nil {
-			log.Printf("[ERROR] Failed to flush session %s: %v", session.ClientID, err)
-			session.mu.Lock()
-			session.dirty = true
-			session.mu.Unlock()
+		if err := sm.saveSessionLocked(session); err != nil {
+			log.Printf("Failed to flush session %s: %v", session.ClientID, err)
+		} else {
+			session.dirty = false
 		}
 		return true
 	})
@@ -806,6 +886,10 @@ func (sm *SessionManager) cleanupExpiredSessions() {
 
 	for _, session := range snapshot {
 		session.mu.Lock()
+		if sm.GetSession(session.ClientID) != session {
+			session.mu.Unlock()
+			continue
+		}
 
 		// Remove expired offline sessions after we finish scanning to minimize time holding the write lock.
 		if !session.Connected && now.Sub(session.LastActivity) > session.ExpiryInterval {
@@ -860,70 +944,71 @@ func (sm *SessionManager) cleanupExpiredSessions() {
 }
 
 func (sm *SessionManager) retryInflightMessages() {
+	var total int
+	sm.activeSessions.Range(func(_, value any) bool {
+		total += sm.retrySession(value.(*PersistentSession), false)
+		return true
+	})
+	metrics.InflightCount.Set(float64(total))
+}
+
+// ResumeInflight retransmits outstanding packets before draining the offline queue.
+func (sm *SessionManager) ResumeInflight(ps *PersistentSession) {
+	sm.retrySession(ps, true)
+}
+
+func (sm *SessionManager) retrySession(ps *PersistentSession, resume bool) int {
 	sm.retryMu.RLock()
 	cb := sm.retryCallback
 	sm.retryMu.RUnlock()
-	if cb == nil {
-		return
-	}
 
 	now := time.Now()
-	retryInterval := sm.config.RetryInterval
-	if retryInterval <= 0 {
-		retryInterval = 30 * time.Second
+	ps.mu.RLock()
+	total := len(ps.InflightQoS1) + len(ps.InflightQoS2)
+	if total == 0 || cb == nil || !ps.Connected {
+		ps.mu.RUnlock()
+		return total
 	}
-
-	// Snapshot inflight messages that are due for a retry. We copy out the
-	// minimal data we need under each session's lock to avoid holding it while
-	// invoking the (potentially slow) redelivery callback.
-	type pending struct {
-		clientID string
-		msg      *InflightMessage
-	}
-	var due []pending
-	var totalInflight int
-
-	sm.activeSessions.Range(func(_, value any) bool {
-		session := value.(*PersistentSession)
-		session.mu.Lock()
-		totalInflight += len(session.InflightQoS1) + len(session.InflightQoS2)
-		for _, m := range session.InflightQoS1 {
-			if m.RetryCount < sm.config.MaxRetryAttempts && now.Sub(m.Timestamp) >= retryInterval {
-				due = append(due, pending{session.ClientID, m})
+	// Take value snapshots so the PUBREC handler can advance the handshake
+	// without racing a callback. Payloads and properties are immutable.
+	var due []InflightMessage
+	last := ps.PacketIDCounter
+	for _, entries := range []map[uint16]*InflightMessage{ps.InflightQoS1, ps.InflightQoS2} {
+		for _, m := range entries {
+			if resume || (m.RetryCount < sm.config.MaxRetryAttempts && now.Sub(m.Timestamp) >= sm.config.RetryInterval) {
+				due = append(due, *m)
 			}
 		}
-		for _, m := range session.InflightQoS2 {
-			if m.RetryCount < sm.config.MaxRetryAttempts && now.Sub(m.Timestamp) >= retryInterval {
-				due = append(due, pending{session.ClientID, m})
-			}
+	}
+	ps.mu.RUnlock()
+
+	// Packet identifiers are allocated sequentially, including wraparound.
+	sort.Slice(due, func(i, j int) bool { return last-due[i].PacketID > last-due[j].PacketID })
+	for _, msg := range due {
+		ps.mu.RLock()
+		current := ps.InflightQoS1[msg.PacketID]
+		if msg.QoS == 2 {
+			current = ps.InflightQoS2[msg.PacketID]
 		}
-		session.mu.Unlock()
-		return true
-	})
-
-	// Expose the live inflight count for observability.
-	metrics.InflightCount.Set(float64(totalInflight))
-
-	for _, p := range due {
-		if err := cb(p.clientID, p.msg.Topic, p.msg.Payload, p.msg.QoS, p.msg.Retain, p.msg.PacketID); err != nil {
-			// Redelivery failed (e.g. subscriber mailbox full / offline); leave
-			// the inflight entry in place for the next retry cycle.
-			log.Printf("[DEBUG] Redelivery deferred for %s packet %d: %v", p.clientID, p.msg.PacketID, err)
+		valid := ps.Connected && current != nil && current.Timestamp == msg.Timestamp && current.PubrelSent == msg.PubrelSent
+		ps.mu.RUnlock()
+		if !valid || sm.GetSession(ps.ClientID) != ps {
 			continue
 		}
-		// Bump the retry counter and reset the timer so we don't spin.
-		if value, exists := sm.activeSessions.Load(p.clientID); exists {
-			s := value.(*PersistentSession)
-			s.mu.Lock()
-			if m, ok := s.InflightQoS1[p.msg.PacketID]; ok {
-				m.RetryCount++
-				m.Timestamp = now
-			} else if m, ok := s.InflightQoS2[p.msg.PacketID]; ok {
-				m.RetryCount++
-				m.Timestamp = now
-			}
-			s.dirty = true
-			s.mu.Unlock()
+		if err := cb(ps.ClientID, msg); err != nil {
+			log.Printf("Redelivery deferred for %s packet %d: %v", ps.ClientID, msg.PacketID, err)
+			continue
 		}
+		ps.mu.Lock()
+		// A concurrent PUBREC may already have advanced this transaction.
+		if current.Timestamp == msg.Timestamp && current.PubrelSent == msg.PubrelSent {
+			if !resume {
+				current.RetryCount++
+			}
+			current.Timestamp = now
+			ps.dirty = true
+		}
+		ps.mu.Unlock()
 	}
+	return total
 }

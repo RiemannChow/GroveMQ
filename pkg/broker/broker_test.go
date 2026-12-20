@@ -616,7 +616,7 @@ func readSessionPublish(t *testing.T, version byte) []byte {
 		_ = serverConn.Close()
 	})
 
-	mb := b.registerSession(ctx, "version-client", serverConn, version, nil)
+	mb := b.registerSession(ctx, "version-client", serverConn, version)
 	require.NotNil(t, mb)
 	mb.Send(session.Publish{Topic: "a/b", Payload: []byte("X"), QoS: 0})
 

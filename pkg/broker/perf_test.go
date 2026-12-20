@@ -338,13 +338,8 @@ func TestBroker_Perf_OfflineQueue(t *testing.T) {
 		pub.Publish(topic, 0, false, payload).WaitTimeout(100 * time.Millisecond)
 	}
 
-	// Wait for the broker to actually finish queueing all publishes BEFORE the
-	// client reconnects. Otherwise, publishes still in flight in the broker's
-	// processPublishPostAck goroutines race the reconnect: once the session is
-	// marked Connected again, QueueMessage early-returns and those messages are
-	// dropped. We poll the real queued count (capped at the broker's
-	// MaxOfflineMessages) so the measurement reflects true offline-queue
-	// capacity rather than a harness race.
+	// QoS 0 has no broker acknowledgement. Wait for the broker to receive
+	// and queue the writes before reconnecting the subscriber.
 	expectCap := 10000
 	if N < expectCap {
 		expectCap = N

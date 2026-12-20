@@ -135,3 +135,45 @@ func TestRouteRemoteDefaultFanoutUnchanged(t *testing.T) {
 		assert.Zero(t, r.SelectorEpoch)
 	}
 }
+
+// The remote node has both an ordinary and a shared subscription. On its
+// ordinary-only turn the empty group selection must survive protobuf encoding.
+func TestForwardPublicationPreservesPropertiesAndGroupSelection(t *testing.T) {
+	ch := make(chan *clusterpb.PublishForward, 2)
+	m, _ := setupTestManager(t, &mockClusterServer{
+		ForwardPublishFunc: func(_ context.Context, req *clusterpb.PublishForward) (*clusterpb.ForwardAck, error) {
+			ch <- req
+			return &clusterpb.ForwardAck{Success: true}, nil
+		},
+	})
+	m.AddPeer(context.Background(), "z", "bufnet")
+	m.AddRemoteRoute("jobs", "z")
+	for _, id := range []string{m.NodeID, "z"} {
+		m.AddRemoteRoute("$share/g/jobs", id)
+		m.loadTable.Update(NodeLoad{NodeId: id, UnixNano: time.Now().UnixNano()})
+	}
+	m.SetBalanceConfig("single", "round_robin")
+	pub := Publication{
+		Topic: "jobs", Payload: []byte("{}"), QoS: 1,
+		UserProperties: map[string][]byte{"trace": []byte("abc")},
+		ResponseTopic:  "replies", CorrelationData: []byte{0, 1, 255}, ContentType: "application/json",
+	}
+	dst := NewManager("z", "", nil)
+	server := NewServer("z", dst)
+	for _, localSelected := range []bool{true, false} {
+		local := m.RoutePublication(pub)
+		require.NotNil(t, local)
+		assert.Equal(t, localSelected, local["g"])
+		req := collectForwards(t, ch, 1)[0]
+		var calls int
+		dst.LocalPublicationFunc = func(got Publication, groups map[string]bool) {
+			calls++
+			assert.Equal(t, pub, got)
+			require.NotNil(t, groups)
+			assert.Equal(t, !localSelected, groups["g"])
+		}
+		_, err := server.ForwardPublish(context.Background(), req)
+		require.NoError(t, err)
+		require.Equal(t, 1, calls)
+	}
+}

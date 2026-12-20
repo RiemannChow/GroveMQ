@@ -189,6 +189,11 @@ message PublishForward {
   // selector_epoch is the routing-table version observed by the publishing
   // node. Diagnostic only; it never participates in the delivery decision.
   uint64 selector_epoch = 13;
+  string response_topic = 14;
+  bytes correlation_data = 15;
+  string content_type = 16;
+  // An empty shared_groups with groups_scoped=true means ordinary members only.
+  bool groups_scoped = 17;
 }
 
 // ForwardAck is the acknowledgment sent in response to a PublishForward message.

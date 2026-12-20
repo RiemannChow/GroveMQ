@@ -33,6 +33,8 @@ import (
 // Publish is an internal message sent to a Session actor, instructing it to
 // deliver an MQTT PUBLISH packet to the client it manages.
 type Publish struct {
+	// Dup marks a retransmission of an unacknowledged QoS 1 or 2 PUBLISH.
+	Dup bool
 	// Topic is the MQTT topic for the message.
 	Topic string
 	// Payload is the content of the message.
@@ -56,6 +58,9 @@ type Publish struct {
 	// routing so that the client can acknowledge the message.
 	PacketID uint16
 }
+
+// Pubrel continues an outbound QoS 2 transaction after PUBREC.
+type Pubrel struct{ PacketID uint16 }
 
 // Stop is an internal message requesting the session actor to terminate.
 // It allows the broker to gently shut down a session, e.g. during a takeover.
@@ -191,6 +196,18 @@ func (s *Session) Start(ctx context.Context, mb *actor.Mailbox) error {
 		}
 
 		switch m := msg.(type) {
+		case Pubrel:
+			pk := packets.Packet{
+				FixedHeader: packets.FixedHeader{Type: packets.Pubrel, Qos: 1},
+				PacketID:    m.PacketID, ProtocolVersion: s.GetProtocolVersion(),
+			}
+			var buf bytes.Buffer
+			if err := pk.PubrelEncode(&buf); err != nil {
+				return err
+			}
+			if err := s.writePacket(buf.Bytes()); err != nil {
+				return err
+			}
 		case Publish:
 			// When a Publish message is received, create an MQTT PUBLISH packet
 			// and write it to the client's connection.
@@ -199,6 +216,7 @@ func (s *Session) Start(ctx context.Context, mb *actor.Mailbox) error {
 					Type:   packets.Publish,
 					Qos:    m.QoS,
 					Retain: m.Retain,
+					Dup:    m.Dup,
 				},
 				TopicName:       m.Topic,
 				Payload:         m.Payload,
@@ -267,17 +285,7 @@ func (s *Session) Start(ctx context.Context, mb *actor.Mailbox) error {
 				continue
 			}
 
-			// Apply a write deadline so a stalled (but not yet dead) connection
-			// fails fast instead of blocking the session actor indefinitely. Only
-			// connections implementing SetWriteDeadline (net.Conn / wsNetConn) are
-			// affected; a zero writeTimeout disables the deadline entirely.
-			if wt := s.GetWriteTimeout(); wt > 0 {
-				if d, ok := s.conn.(interface{ SetWriteDeadline(time.Time) error }); ok {
-					_ = d.SetWriteDeadline(time.Now().Add(wt))
-				}
-			}
-
-			if _, err := s.conn.Write(buf.Bytes()); err != nil {
+			if err := s.writePacket(buf.Bytes()); err != nil {
 				log.Printf("Error writing to client %s: %v", s.ID, err)
 				// Returning an error will cause the supervisor to treat this as a
 				// failure and restart the actor if the strategy allows.
@@ -297,11 +305,27 @@ func (s *Session) Start(ctx context.Context, mb *actor.Mailbox) error {
 	}
 }
 
+func (s *Session) writePacket(buf []byte) error {
+	if wt := s.GetWriteTimeout(); wt > 0 {
+		if d, ok := s.conn.(interface{ SetWriteDeadline(time.Time) error }); ok {
+			if err := d.SetWriteDeadline(time.Now().Add(wt)); err != nil {
+				return err
+			}
+			defer d.SetWriteDeadline(time.Time{})
+		}
+	}
+	_, err := s.conn.Write(buf)
+	return err
+}
+
 // encodePublishPacket manually encodes a PUBLISH packet with MQTT 5.0 properties support
 func (s *Session) encodePublishPacket(w io.Writer, pk *packets.Packet, qos byte) error {
 	// Fixed header
 	packetType := byte(3) // PUBLISH
 	flags := (qos << 1) & 0x06
+	if pk.FixedHeader.Dup && qos > 0 {
+		flags |= 0x08
+	}
 	if pk.FixedHeader.Retain {
 		flags |= 0x01
 	}

@@ -457,3 +457,56 @@ func TestSessionPersistence(t *testing.T) {
 	assert.Contains(t, session2.Subscriptions, "test/persistence")
 	assert.Equal(t, byte(2), session2.Subscriptions["test/persistence"])
 }
+
+func TestInboundQoS2SurvivesRestartUntilRelease(t *testing.T) {
+	store := storage.NewMemStore()
+	sm := NewSessionManager(store, nil)
+	ps, present, err := sm.OpenSession("receiver", true, time.Hour)
+	require.NoError(t, err)
+	require.False(t, present)
+	require.NoError(t, sm.SetInboundQoS2(ps, 7, true))
+	require.NoError(t, sm.DisconnectSession("receiver", true))
+	require.NoError(t, sm.Close())
+
+	after := NewSessionManager(store, nil)
+	defer after.Close()
+	ps, present, err = after.OpenSession("receiver", false, time.Hour)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.True(t, ps.HasInboundQoS2(7))
+	require.NoError(t, after.SetInboundQoS2(ps, 7, false))
+	require.False(t, ps.HasInboundQoS2(7))
+	require.NoError(t, after.SetInboundQoS2(ps, 8, true))
+	require.NoError(t, after.DisconnectSession("receiver", true))
+	fresh, present, err := after.OpenSession("receiver", true, time.Hour)
+	require.NoError(t, err)
+	require.False(t, present)
+	require.False(t, fresh.HasInboundQoS2(8))
+}
+
+func TestOfflineReplayRetriesOnlyUnsentMessages(t *testing.T) {
+	sm := createTestSessionManager(t)
+	defer sm.Close()
+	_, err := sm.CreateOrResumeSession("r", false, time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, sm.DisconnectSession("r", true))
+	for _, payload := range []string{"a", "b", "c"} {
+		require.NoError(t, sm.QueueMessage("r", "topic", []byte(payload), 1, false))
+	}
+	ps, err := sm.CreateOrResumeSession("r", false, time.Hour)
+	require.NoError(t, err)
+	offline := NewOfflineMessageManager(sm)
+	var attempts []string
+	offline.SetDeliveryCallback("r", func(_, _ string, payload []byte, _ byte, _ bool) error {
+		attempts = append(attempts, string(payload))
+		if len(attempts) == 2 {
+			return assert.AnError
+		}
+		return nil
+	})
+	require.ErrorIs(t, offline.DeliverOfflineMessages("r"), assert.AnError)
+	require.True(t, ps.HasQueuedMessages())
+	require.NoError(t, offline.DeliverOfflineMessages("r"))
+	require.False(t, ps.HasQueuedMessages())
+	assert.Equal(t, []string{"a", "b", "b", "c"}, attempts)
+}

@@ -76,7 +76,8 @@ func (m *Manager) matchWithGroups(topicName string) Selection {
 // subscriptions keep fan-out; each shared group is delivered to exactly one
 // node. Node selection is a pure in-memory operation performed only at the
 // publishing node, after the route-table lock has been released.
-func (m *Manager) routeRemoteSingle(topicName string, payload []byte, publishQoS byte) {
+func (m *Manager) routeRemoteSingle(pub Publication) map[string]bool {
+	topicName := pub.Topic
 	sel := m.matchWithGroups(topicName)
 
 	m.mu.RLock()
@@ -136,12 +137,11 @@ func (m *Manager) routeRemoteSingle(topicName string, payload []byte, publishQoS
 	}
 	sort.Strings(nodeIDs)
 
+	local := make(map[string]bool)
 	for _, nodeID := range nodeIDs {
 		groups := plans[nodeID]
-		if len(groups) == 0 {
-			// This node has no shared-group member for this topic, so the
-			// historical LocalPublishFunc cannot deliver a stray group member.
-			m.forwardToNode(topicName, payload, nodeID, publishQoS)
+		if nodeID == m.NodeID {
+			local = groups
 			continue
 		}
 		groupList := make([]string, 0, len(groups))
@@ -149,41 +149,15 @@ func (m *Manager) routeRemoteSingle(topicName string, payload []byte, publishQoS
 			groupList = append(groupList, g)
 		}
 		sort.Strings(groupList)
-		m.forwardToNodeShared(topicName, payload, nodeID, groupList, epoch, publishQoS)
+		// Even when this node was selected for ordinary subscriptions only,
+		// do not let its local delivery pick an unassigned shared member.
+		m.forwardToNode(pub, nodeID, "", groupList, epoch, true)
 	}
+	return local
 }
 
-// forwardToNodeShared sends a group-scoped forward. The receiving node
-// delivers to exactly these groups (plus ordinary subscribers) and must not
-// re-broadcast to other nodes.
-func (m *Manager) forwardToNodeShared(topicName string, payload []byte, nodeID string, groups []string, epoch uint64, qos byte) {
-	if nodeID == m.NodeID {
-		m.deliverSharedLocally(topicName, payload, groups, qos)
-		return
-	}
-	m.forwardToNodeFromEx(topicName, payload, nodeID, "", qos, groups, epoch)
-}
-
-// deliverSharedLocally is used when the publishing node itself is selected.
-func (m *Manager) deliverSharedLocally(topicName string, payload []byte, groups []string, qos byte) {
-	set := make(map[string]bool, len(groups))
-	for _, g := range groups {
-		set[g] = true
-	}
-	if m.LocalSharedPublishFunc != nil {
-		m.LocalSharedPublishFunc(topicName, payload, qos, set)
-		return
-	}
-	// No group-scoped callback wired (e.g. a minimal test manager): degrade to
-	// the historical local delivery rather than dropping the message.
-	if m.LocalPublishFunc != nil {
-		m.LocalPublishFunc(topicName, payload, qos)
-	}
-}
-
-// forwardToNodeFromEx is forwardToNodeFrom with group-scoped forwarding
-// metadata that must survive a relay hop.
-func (m *Manager) forwardToNodeFromEx(topicName string, payload []byte, nodeID, exclude string, qos byte, groups []string, epoch uint64) {
+// forwardToNode sends directly or through a relay, excluding the preceding hop.
+func (m *Manager) forwardToNode(pub Publication, nodeID, exclude string, groups []string, epoch uint64, scoped bool) {
 	if nodeID == m.NodeID {
 		return
 	}
@@ -216,11 +190,11 @@ func (m *Manager) forwardToNodeFromEx(topicName string, payload []byte, nodeID, 
 	m.mu.RUnlock()
 
 	if ok {
-		m.sendForwardEx(peer, topicName, payload, "", qos, groups, epoch)
+		m.sendForward(peer, pub, "", groups, epoch, scoped)
 	} else if relay != nil {
-		m.sendForwardEx(relay, topicName, payload, nodeID, qos, groups, epoch)
+		m.sendForward(relay, pub, nodeID, groups, epoch, scoped)
 	} else {
-		log.Printf("Cannot forward publish for %s: no route to node %s", topicName, nodeID)
+		log.Printf("Cannot forward publish for %s: no route to node %s", pub.Topic, nodeID)
 	}
 }
 

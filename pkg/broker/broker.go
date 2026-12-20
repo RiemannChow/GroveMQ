@@ -50,7 +50,7 @@ import (
 	"github.com/turtacn/grovemq/pkg/integration"
 	"github.com/turtacn/grovemq/pkg/metrics"
 	"github.com/turtacn/grovemq/pkg/persistent"
-	clusterpb "github.com/turtacn/grovemq/pkg/proto/cluster"
+
 	"github.com/turtacn/grovemq/pkg/retainer"
 	"github.com/turtacn/grovemq/pkg/rules"
 	"github.com/turtacn/grovemq/pkg/session"
@@ -61,8 +61,6 @@ import (
 	tlspkg "github.com/turtacn/grovemq/pkg/tls"
 	"github.com/turtacn/grovemq/pkg/topic"
 )
-
-const qosDuplicateWindow = 30 * time.Second
 
 // Broker is the central component of the MQTT server. It acts as the main
 // supervisor for client sessions and handles the core logic of message routing,
@@ -100,8 +98,9 @@ type Broker struct {
 	// Connector management
 	connectorManager *connector.ConnectorManager
 
-	// Track processed QoS 1 packet IDs per client to suppress duplicates
-	processedQoS1 map[string]map[uint16]time.Time
+	// owners serializes teardown and takeover for each Client ID independently.
+	owners   sync.Map   // client ID -> *clientConn
+	routesMu sync.Mutex // guards local filter membership and route transitions
 
 	// Rule engine
 	ruleEngine *rules.RuleEngine
@@ -291,14 +290,14 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 	offlineMgr := persistent.NewOfflineMessageManager(sessionMgr)
 
 	b := &Broker{
-		sup:                  supervisor.NewOneForOneSupervisor(),
-		sessions:             storage.NewMemStore(),
-		stateStore:           sessionStore,
-		topics:               topic.NewStore(),
-		cluster:              clusterMgr,
-		nodeID:               nodeID,
-		authChain:            auth.NewAuthChain(),
-		processedQoS1:        make(map[string]map[uint16]time.Time),
+		sup:        supervisor.NewOneForOneSupervisor(),
+		sessions:   storage.NewMemStore(),
+		stateStore: sessionStore,
+		topics:     topic.NewStore(),
+		cluster:    clusterMgr,
+		nodeID:     nodeID,
+		authChain:  auth.NewAuthChain(),
+
 		retainer:             ret,
 		certManager:          tlspkg.NewCertificateManager(),
 		persistentSessionMgr: sessionMgr,
@@ -319,7 +318,7 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 
 	// Wire the inflight retry callback so the session manager can ask the broker
 	// to redeliver unacknowledged QoS 1/2 messages to their subscribers.
-	sessionMgr.SetRetryCallback(b.redeliver)
+	sessionMgr.SetInflightRetryCallback(b.redeliver)
 
 	// Initialize rule engine with connector manager
 	b.ruleEngine = rules.NewRuleEngine(b.connectorManager)
@@ -366,6 +365,7 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 	if clusterMgr != nil {
 		// Set the callback for the cluster manager to publish locally,
 		// preserving the originating publish's QoS.
+		clusterMgr.LocalPublicationFunc = b.deliverPublication
 		clusterMgr.LocalPublishFunc = b.RouteToLocalSubscribersWithQoS
 		clusterMgr.LocalSharedPublishFunc = b.RouteToLocalSharedSubscribers
 		clusterMgr.LocalLoadFunc = b.localLoad
@@ -678,7 +678,7 @@ func (b *Broker) deliverOfflineMessage(clientID, topic string, payload []byte, q
 		}
 	}
 
-	// Deliver without blocking the caller (the offline-delivery goroutine). A
+	// Deliver without blocking the connection reader. A
 	// full mailbox leaves the QoS 1/2 inflight entry in place for retry; a QoS 0
 	// message is dropped (best-effort).
 	if !sessionMailbox.SendNoWait(msg) {
@@ -692,7 +692,6 @@ func (b *Broker) deliverOfflineMessage(clientID, topic string, payload []byte, q
 
 // handleTLSConnection manages a single TLS client connection with certificate authentication.
 func (b *Broker) handleTLSConnection(ctx context.Context, conn net.Conn) {
-	metrics.ConnectionsTotal.Inc()
 	defer conn.Close()
 	log.Printf("Accepted TLS connection from %s", conn.RemoteAddr())
 
@@ -720,313 +719,19 @@ func (b *Broker) handleTLSConnection(ctx context.Context, conn net.Conn) {
 		// Find X.509 authenticator in the auth chain
 		for _, authenticator := range b.authChain.GetAuthenticators() {
 			if x509Auth, ok := authenticator.(*x509.X509Authenticator); ok && x509Auth.Enabled() {
-				var authErr error
 				certIdentity, certAuthResult = x509Auth.AuthenticateWithCertificate(&connState)
 				if certAuthResult == auth.AuthSuccess {
 					log.Printf("[INFO] Certificate authentication successful for %s, identity: %s", conn.RemoteAddr(), certIdentity)
 					break
 				} else if certAuthResult == auth.AuthFailure {
-					log.Printf("[WARN] Certificate authentication failed for %s: %v", conn.RemoteAddr(), authErr)
+					log.Printf("[WARN] Certificate authentication failed for %s", conn.RemoteAddr())
 					return
 				}
 			}
 		}
 	}
 
-	reader := bufio.NewReader(tlsConn)
-	var clientID string
-	var sessionMailbox *actor.Mailbox
-	connCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-
-	var receivedDisconnectPacket bool // Track if we received a proper DISCONNECT packet
-	var tlsNegotiatedVersion byte = 4
-	for {
-		log.Printf("[DEBUG] About to read packet from TLS %s (clientID: %s)", conn.RemoteAddr(), clientID)
-		pk, err := readPacket(reader, tlsNegotiatedVersion)
-		if err != nil {
-			log.Printf("[DEBUG] Error reading packet from TLS %s (clientID: %s): %v", conn.RemoteAddr(), clientID, err)
-			if err != io.EOF {
-				log.Printf("Error reading packet from TLS %s (client: %s): %v", conn.RemoteAddr(), clientID, err)
-			}
-			break
-		}
-
-		log.Printf("[DEBUG] Received packet type: %d from TLS %s (clientID: %s)", pk.FixedHeader.Type, conn.RemoteAddr(), clientID)
-
-		switch pk.FixedHeader.Type {
-		case packets.Connect:
-			tlsNegotiatedVersion = pk.ProtocolVersion
-			clientID = pk.Connect.ClientIdentifier
-			cleanSession := pk.Connect.Clean
-			keepAlive := time.Duration(pk.Connect.Keepalive) * time.Second
-
-			log.Printf("[DEBUG] TLS CONNECT packet received from %s - ClientID: '%s'", conn.RemoteAddr(), clientID)
-			log.Printf("[DEBUG] TLS CONNECT details - CleanSession: %t, KeepAlive: %d", cleanSession, pk.Connect.Keepalive)
-
-			// MQTT Protocol compliance: Check client ID validity (TLS)
-			if clientID == "" {
-				// According to MQTT 3.1.1, if clientID is empty and cleanSession is false, reject connection
-				if !cleanSession {
-					log.Printf("[ERROR] TLS CONNECT from %s has empty client ID with cleanSession=false. Protocol violation.", conn.RemoteAddr())
-					resp := packets.Packet{
-						FixedHeader: packets.FixedHeader{Type: packets.Connack},
-						ReasonCode:  0x85, // Client Identifier not valid
-					}
-					writePacket(conn, &resp)
-					return
-				}
-				// Generate a unique client ID for clean session clients
-				clientID = generateClientID()
-				log.Printf("[INFO] Generated client ID '%s' for empty clientID with cleanSession=true (TLS)", clientID)
-			}
-
-			// Handle authentication - prioritize certificate authentication if successful
-			var authResult auth.AuthResult
-			var username string
-
-			if certAuthResult == auth.AuthSuccess {
-				// Use certificate identity as username
-				username = certIdentity
-				authResult = auth.AuthSuccess
-				log.Printf("[INFO] Using certificate authentication for client %s with identity: %s", clientID, certIdentity)
-			} else {
-				// Fall back to traditional username/password authentication
-				var password string
-				if pk.Connect.UsernameFlag {
-					username = string(pk.Connect.Username)
-					log.Printf("[DEBUG] Username provided: '%s'", username)
-				}
-				if pk.Connect.PasswordFlag {
-					password = string(pk.Connect.Password)
-					log.Printf("[DEBUG] Password provided: %t", password != "")
-				}
-
-				// Perform traditional authentication
-				authResult = b.authChain.Authenticate(username, password)
-				log.Printf("[DEBUG] Traditional authentication result for client %s (user: %s): %s", clientID, username, authResult.String())
-			}
-
-			var connackCode byte
-			switch authResult {
-			case auth.AuthSuccess:
-				connackCode = packets.CodeSuccess.Code
-				log.Printf("[INFO] Authentication successful for TLS client %s (user: %s)", clientID, username)
-			case auth.AuthFailure:
-				connackCode = connackReturnCode(pk.ProtocolVersion, 0x84) // Bad username or password
-				log.Printf("[WARN] Authentication failed for TLS client %s (user: %s)", clientID, username)
-			case auth.AuthError:
-				connackCode = connackReturnCode(pk.ProtocolVersion, 0x80) // Unspecified error
-				log.Printf("[ERROR] Authentication error for TLS client %s (user: %s)", clientID, username)
-			case auth.AuthIgnore:
-				// AuthIgnore means the chain was explicitly disabled via config
-				// (auth.enabled=false). An enabled chain never returns AuthIgnore;
-				// it returns AuthFailure for unknown users instead.
-				connackCode = packets.CodeSuccess.Code
-				log.Printf("[INFO] Authentication ignored for TLS client %s (user: %s), allowing connection", clientID, username)
-			}
-
-			// Run the synchronous OnClientConnect decision hook (same semantics
-			// as the non-TLS path): only for already-authenticated clients, and
-			// a denial flips the CONNACK reason code to close the socket.
-			if connackCode == packets.CodeSuccess.Code {
-				if decision, hErr := b.hooks.OnClientConnect(connCtx, &hooks.ClientConnectCtx{
-					ClientID:   clientID,
-					Username:   username,
-					RemoteAddr: conn.RemoteAddr().String(),
-					KeepAlive:  int(keepAlive.Seconds()),
-					CleanStart: cleanSession,
-					ProtoVer:   int(pk.ProtocolVersion),
-				}); hErr != nil || (decision != nil && !decision.Allow) {
-					reason := "connection rejected by hook"
-					if decision != nil && decision.Reason != "" {
-						reason = decision.Reason
-					}
-					log.Printf("[WARN] Connection rejected by hook for TLS client %s: %s", clientID, reason)
-					connackCode = connackReturnCode(pk.ProtocolVersion, 0x87) // Not authorized
-				}
-			}
-
-			// Access-layer admission (design §6.2): evaluated AFTER
-			// authentication, BEFORE session creation. MQTT 5.0 only.
-			// A client arriving with a valid one-hop redirect credential is
-			// force-accepted locally, closing the redirect loop.
-			var serverRef string
-			var redirectProps []packets.UserProperty
-			redirected := b.RedirectTokenFunc != nil && b.RedirectTokenFunc(clientID, connectUserProperties(pk))
-			if !redirected && b.AdmissionFunc != nil && connackCode == packets.CodeSuccess.Code {
-				if code, ref := b.AdmissionFunc(clientID, pk.ProtocolVersion); code != 0 {
-					connackCode = code
-					serverRef, redirectProps = splitAdmissionRef(ref)
-					log.Printf("[INFO] Redirecting TLS client %s to %s (0x%02x)", clientID, serverRef, code)
-				}
-			}
-
-			// Send CONNACK response
-			resp := packets.Packet{
-				FixedHeader: packets.FixedHeader{Type: packets.Connack},
-				ReasonCode:  connackCode,
-			}
-
-			// Echo the client's negotiated protocol version so the CONNACK is
-			// encoded in the correct wire format for both success and failure
-			// (see plain handler for rationale).
-			resp.ProtocolVersion = pk.ProtocolVersion
-
-			if serverRef != "" {
-				// mochi-mqtt encodes PropServerReference (28) and the user
-				// properties for us. The reference is a bare endpoint; the
-				// one-hop credential travels as user properties instead.
-				resp.Properties.ServerReference = serverRef
-				resp.Properties.User = append(resp.Properties.User, redirectProps...)
-			}
-
-			// Set MQTT 5.0 properties in CONNACK only on successful auth.
-			if connackCode == packets.CodeSuccess.Code {
-				resp.Properties.TopicAliasMaximum = 100
-				resp.Properties.TopicAliasFlag = true
-
-				if pk.Properties.RequestResponseInfo == 1 {
-					resp.Properties.ResponseInfo = fmt.Sprintf("response-info://%s/response/", b.nodeID)
-					log.Printf("[DEBUG] Set response info for TLS client %s: %s", clientID, resp.Properties.ResponseInfo)
-				}
-			}
-
-			log.Printf("[DEBUG] Sending CONNACK to TLS client %s with reason code: 0x%02x", clientID, connackCode)
-			err = writePacket(conn, &resp)
-			if err != nil {
-				log.Printf("[ERROR] Failed to send CONNACK to TLS client %s: %v", clientID, err)
-				return
-			}
-
-			// If authentication failed, close the connection
-			if connackCode != packets.CodeSuccess.Code {
-				log.Printf("[INFO] Closing TLS connection for client %s due to authentication failure", clientID)
-				return
-			}
-
-			// Continue with the rest of the connection handling (same as non-TLS)
-			// Handle persistent session creation/resumption
-			var sessionExpiry time.Duration
-			if keepAlive > 0 {
-				sessionExpiry = keepAlive * 2
-			} else {
-				sessionExpiry = 24 * time.Hour
-			}
-
-			persistentSession, err := b.persistentSessionMgr.CreateOrResumeSession(clientID, cleanSession, sessionExpiry)
-			if err != nil {
-				log.Printf("[ERROR] Failed to create/resume persistent session for TLS %s: %v", clientID, err)
-				return
-			}
-
-			shouldDeliverOffline := !cleanSession && len(persistentSession.MessageQueue) > 0
-
-			if pk.Connect.WillFlag {
-				willTopic := pk.Connect.WillTopic
-				willPayload := pk.Connect.WillPayload
-				willQoS := pk.Connect.WillQos
-				willRetain := pk.Connect.WillRetain
-
-				// MQTT Protocol compliance: Validate Will message format
-				if len(willTopic) == 0 {
-					log.Printf("[ERROR] TLS CONNECT from %s has Will flag but empty will topic. Protocol violation.", conn.RemoteAddr())
-					resp := packets.Packet{
-						FixedHeader: packets.FixedHeader{Type: packets.Connack},
-						ReasonCode:  0x85, // Client Identifier not valid (used for protocol violations)
-					}
-					writePacket(conn, &resp)
-					return
-				}
-
-				// Validate Will QoS
-				if willQoS > 2 {
-					log.Printf("[ERROR] TLS CONNECT from %s has invalid Will QoS %d. Protocol violation.", conn.RemoteAddr(), willQoS)
-					resp := packets.Packet{
-						FixedHeader: packets.FixedHeader{Type: packets.Connack},
-						ReasonCode:  0x85, // Client Identifier not valid (used for protocol violations)
-					}
-					writePacket(conn, &resp)
-					return
-				}
-
-				err = b.persistentSessionMgr.SetWillMessage(clientID, willTopic, willPayload, willQoS, willRetain, 0)
-				if err != nil {
-					log.Printf("[ERROR] Failed to set will message for TLS %s: %v", clientID, err)
-				} else {
-					log.Printf("[INFO] Set will message for TLS client %s: topic=%s", clientID, willTopic)
-				}
-			}
-
-			log.Printf("[DEBUG] Registering session for TLS client %s", clientID)
-			// Pass the version negotiated in CONNECT so the session actor encodes
-			// outbound PUBLISH/SUBACK/DISCONNECT packets with the right MQTT 5.0
-			// property block (and reason codes) instead of always emitting 3.1.1.
-			sessionMailbox = b.registerSession(connCtx, clientID, conn, pk.ProtocolVersion, persistentSession)
-			log.Printf("[DEBUG] Session registered successfully for TLS client %s, mailbox: %p", clientID, sessionMailbox)
-
-			b.mu.Lock()
-			b.topicAliasManagers[clientID] = newClientTopicAliasManager(100)
-			b.mu.Unlock()
-			log.Printf("[DEBUG] Topic alias manager created for TLS client %s", clientID)
-
-			b.offlineMessageMgr.SetDeliveryCallback(clientID, b.deliverOfflineMessage)
-
-			if !cleanSession && len(persistentSession.Subscriptions) > 0 {
-				log.Printf("[DEBUG] Restoring %d subscriptions for persistent TLS session %s", len(persistentSession.Subscriptions), clientID)
-				for topic, qos := range persistentSession.Subscriptions {
-					b.topics.Subscribe(topic, clientID, sessionMailbox, qos)
-					log.Printf("[DEBUG] Restored subscription: TLS Client=%s, Topic=%s, QoS=%d", clientID, topic, qos)
-				}
-			}
-
-			if shouldDeliverOffline {
-				go func() {
-					time.Sleep(100 * time.Millisecond)
-					if err := b.offlineMessageMgr.DeliverOfflineMessages(clientID); err != nil {
-						log.Printf("[ERROR] Failed to deliver offline messages to TLS %s: %v", clientID, err)
-					}
-				}()
-			}
-
-			log.Printf("[INFO] TLS Client %s connected successfully with user: %s (cleanSession: %t)", clientID, username, cleanSession)
-
-		default:
-			// Handle all other packet types exactly the same as regular connections
-			// For now, we'll just log and break to avoid implementing all cases again
-			log.Printf("[DEBUG] Received packet type %d from TLS client %s, delegating to standard handler", pk.FixedHeader.Type, clientID)
-			// Break out of this loop and let standard connection handling take over
-			goto tls_end_loop
-		}
-
-		if err != nil {
-			log.Printf("Error handling packet for TLS %s: %v", clientID, err)
-			return
-		}
-	}
-tls_end_loop:
-
-	// Cleanup logic (same as regular connections)
-	if clientID != "" {
-		// Only consider it graceful if we received a proper DISCONNECT packet
-		// EOF and other errors indicate unexpected disconnection
-		isGracefulDisconnect := receivedDisconnectPacket
-
-		if disconnectErr := b.persistentSessionMgr.DisconnectSession(clientID, isGracefulDisconnect); disconnectErr != nil {
-			log.Printf("[ERROR] Failed to handle disconnect for TLS %s: %v", clientID, disconnectErr)
-		}
-
-		b.offlineMessageMgr.RemoveDeliveryCallback(clientID)
-
-		b.mu.Lock()
-		delete(b.topicAliasManagers, clientID)
-		b.mu.Unlock()
-		log.Printf("[DEBUG] Topic alias manager removed for TLS client %s", clientID)
-
-		b.fireClientDisconnected(connCtx, clientID, "TLS client disconnected")
-		b.unregisterSession(clientID)
-		log.Printf("TLS Client %s disconnected (graceful: %t).", clientID, isGracefulDisconnect)
-	}
+	b.serveConnection(ctx, conn, certIdentity, certAuthResult)
 }
 
 // connackReturnCode maps an MQTT 5.0 CONNACK reason code to the closest valid
@@ -1060,10 +765,15 @@ func subackReturnCode(pv byte, v5 byte) byte {
 
 // handleConnection manages a single client connection.
 func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
-	metrics.ConnectionsTotal.Inc()
 	defer conn.Close()
-	log.Printf("Accepted connection from %s", conn.RemoteAddr())
+	b.serveConnection(ctx, conn, "", auth.AuthIgnore)
+}
 
+// TLS, TCP and WebSocket share one MQTT packet loop and cleanup path.
+func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity string, certResult auth.AuthResult) {
+	metrics.ConnectionsTotal.Inc()
+	conn := &clientConn{Conn: raw, timeout: b.WriteTimeout, done: make(chan struct{})}
+	var persistentSession *persistent.PersistentSession
 	reader := bufio.NewReader(conn)
 	var clientID string
 	var sessionMailbox *actor.Mailbox
@@ -1094,11 +804,16 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			log.Printf("[DEBUG] Error reading packet from %s (clientID: %s): %v", conn.RemoteAddr(), clientID, err)
 			if netErr, ok := err.(net.Error); ok && netErr.Timeout() {
 				log.Printf("[INFO] Client %s timed out due to keep-alive. Closing connection.", clientID)
-				// Send DISCONNECT packet for timeout
+				if negotiatedVersion < 5 {
+					return
+				}
+				// A non-reading client must not prevent teardown.
+				stopClose := time.AfterFunc(time.Second, func() { _ = conn.Close() })
+				defer stopClose.Stop()
 				resp := packets.Packet{
 					FixedHeader:     packets.FixedHeader{Type: packets.Disconnect},
 					ProtocolVersion: negotiatedVersion,
-					ReasonCode:      0x8E, // Keep Alive Timeout
+					ReasonCode:      0x8D, // Keep Alive Timeout
 				}
 				writePacket(conn, &resp)
 				return
@@ -1226,6 +941,9 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 				return
 			}
 
+			if certResult == auth.AuthSuccess {
+				username = certIdentity
+			}
 			// Check blacklist before authentication
 			clientIP := strings.Split(conn.RemoteAddr().String(), ":")[0]
 			allowed, reason, err := b.blacklistMiddleware.CheckClientConnection(connectClientID, username, clientIP, "mqtt")
@@ -1250,7 +968,10 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			// There is deliberately no client-ID based bypass: an untrusted client
 			// can choose its own client ID, so any prefix allow-list is a remote
 			// authentication bypass.
-			authResult := b.authChain.Authenticate(username, password)
+			authResult := certResult
+			if authResult != auth.AuthSuccess {
+				authResult = b.authChain.Authenticate(username, password)
+			}
 
 			log.Printf("[DEBUG] Authentication result for client %s (user: %s): %s", connectClientID, username, authResult.String())
 
@@ -1312,28 +1033,45 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 				}
 			}
 
-			// Enforce the maximum connection limit before committing to this
-			// connection. A slot is reserved atomically; if the limit is reached
-			// we reject (MQTT 5.0: 0x97 Quota Exceeded; MQTT 3.1/3.1.1 has no
-			// such code, so we simply close the socket). The slot is released in
-			// removeConnection on disconnect.
-			if serverRef == "" && b.MaxConnections > 0 {
+			// Claim ownership before resuming any state. Wait for the former reader
+			// to finish its cleanup so it cannot remove the new subscriptions.
+			var present bool
+			if connackCode == 0 {
+				if !b.claimClient(connCtx, connectClientID, conn) {
+					return
+				}
+				defer b.releaseClient(connectClientID, conn)
 				if !b.reserveConnectionSlot() {
-					log.Printf("[WARN] Connection rejected for %s: max_connections (%d) reached", connectClientID, b.MaxConnections)
-					if pk.ProtocolVersion == 5 {
-						connackCode = 0x97 // Quota Exceeded
-					} else {
-						// MQTT 3.1/3.1.1 has no quota-exceeded reason code; close
-						// the socket without sending a successful CONNACK.
+					if pk.ProtocolVersion < 5 {
 						return
+					}
+					connackCode = 0x97
+				} else {
+					defer atomic.AddInt64(&b.activeConns, -1)
+					var expiry time.Duration
+					if pk.ProtocolVersion == 5 {
+						expiry = time.Duration(pk.Properties.SessionExpiryInterval) * time.Second
+					} else if !connectCleanSession {
+						expiry = persistent.DefaultConfig().DefaultSessionExpiry
+					}
+					persistentSession, present, err = b.persistentSessionMgr.OpenSession(connectClientID, connectCleanSession, expiry)
+					if err != nil {
+						log.Printf("Opening session for %s: %v", connectClientID, err)
+						connackCode = connackReturnCode(pk.ProtocolVersion, 0x80)
+					} else {
+						clientID = connectClientID
+						defer func() {
+							b.finishConnection(connCtx, clientID, sessionMailbox, receivedDisconnectPacket)
+						}()
 					}
 				}
 			}
 
 			// Send CONNACK response
 			resp := packets.Packet{
-				FixedHeader: packets.FixedHeader{Type: packets.Connack},
-				ReasonCode:  connackCode,
+				SessionPresent: present,
+				FixedHeader:    packets.FixedHeader{Type: packets.Connack},
+				ReasonCode:     connackCode,
 			}
 
 			// Echo the client's negotiated protocol version so the CONNACK is
@@ -1378,24 +1116,6 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 				return
 			}
 
-			// Handle persistent session creation/resumption
-			var sessionExpiry time.Duration
-			if connectKeepAlive > 0 {
-				sessionExpiry = connectKeepAlive * 2 // Default to 2x keepalive
-			} else {
-				sessionExpiry = 24 * time.Hour // Default to 24 hours
-			}
-
-			// Create or resume persistent session
-			persistentSession, err := b.persistentSessionMgr.CreateOrResumeSession(connectClientID, connectCleanSession, sessionExpiry)
-			if err != nil {
-				log.Printf("[ERROR] Failed to create/resume persistent session for %s: %v", connectClientID, err)
-				return
-			}
-
-			// Check if we should deliver offline messages (before setting callbacks)
-			shouldDeliverOffline := !connectCleanSession && len(persistentSession.MessageQueue) > 0
-
 			// Handle will message if present
 			if pk.Connect.WillFlag {
 				willTopic := pk.Connect.WillTopic
@@ -1420,7 +1140,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			// Use the version negotiated in CONNECT. Hard-coding 4 here disabled
 			// the MQTT 5.0 property encoder in session.encodePublishPacket even
 			// for clients that completed a v5 handshake.
-			sessionMailbox = b.registerSession(connCtx, connectClientID, conn, pk.ProtocolVersion, persistentSession)
+			sessionMailbox = b.registerSession(connCtx, connectClientID, conn, pk.ProtocolVersion)
 			log.Printf("[DEBUG] Session registered successfully for client %s, mailbox: %p", connectClientID, sessionMailbox)
 
 			// Create topic alias manager for this client (MQTT 5.0)
@@ -1432,28 +1152,14 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			// Set delivery callback for this specific client
 			b.offlineMessageMgr.SetDeliveryCallback(connectClientID, b.deliverOfflineMessage)
 
-			// If this is a persistent session resumption, restore subscriptions to topic store
-			if !connectCleanSession && len(persistentSession.Subscriptions) > 0 {
-				log.Printf("[DEBUG] Restoring %d subscriptions for persistent session %s", len(persistentSession.Subscriptions), connectClientID)
-				for topic, qos := range persistentSession.Subscriptions {
-					b.topics.Subscribe(topic, connectClientID, sessionMailbox, qos)
-					log.Printf("[DEBUG] Restored subscription: Client=%s, Topic=%s, QoS=%d", connectClientID, topic, qos)
+			if present {
+				b.persistentSessionMgr.ResumeInflight(persistentSession)
+				for filter, qos := range persistentSession.SubscriptionsSnapshot() {
+					b.subscribe(filter, clientID, sessionMailbox, qos)
 				}
+				b.drainOffline(persistentSession)
 			}
 
-			// Deliver offline messages if this is a reconnection
-			if shouldDeliverOffline {
-				go func() {
-					time.Sleep(100 * time.Millisecond) // Brief delay to ensure session is fully established
-					if err := b.offlineMessageMgr.DeliverOfflineMessages(connectClientID); err != nil {
-						log.Printf("[ERROR] Failed to deliver offline messages to %s: %v", connectClientID, err)
-					}
-				}()
-			}
-
-			log.Printf("[INFO] Client %s connected successfully with user: %s (cleanSession: %t)", connectClientID, username, connectCleanSession)
-			// Update the loop-scoped clientID and keepAlive after successful connection
-			clientID = connectClientID
 			keepAlive = connectKeepAlive
 
 			// Record real connection metadata for observability (connections list, dashboard)
@@ -1520,7 +1226,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 
 			log.Printf("[DEBUG] Processing SUBSCRIBE for client %s with session mailbox: %p", clientID, sessionMailbox)
 
-			var newRoutes []*clusterpb.Route
+			var accepted []packets.Subscription
 			var reasonCodes []byte
 
 			// Process each subscription filter
@@ -1538,7 +1244,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 				// $share/<group>/<topic> with a plain group name. A malformed
 				// filter would register a route key no published topic can
 				// ever match (design §5.2.1).
-				sharedGroup, _, parseErr := topic.ParseSharedFilter(sub.Filter)
+				_, _, parseErr := topic.ParseSharedFilter(sub.Filter)
 				if parseErr != nil {
 					log.Printf("[ERROR] Client %s sent invalid shared filter '%s': %v", clientID, sub.Filter, parseErr)
 					reasonCodes = append(reasonCodes, subackReturnCode(pk.ProtocolVersion, 0x9F)) // Topic filter invalid
@@ -1618,7 +1324,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 				log.Printf("[DEBUG] Storing subscription: Client=%s, Topic=%s, GrantedQoS=%d", clientID, sub.Filter, grantedQoS)
 
 				// Store subscription in topic store for routing
-				b.topics.Subscribe(sub.Filter, clientID, sessionMailbox, grantedQoS)
+				b.subscribe(sub.Filter, clientID, sessionMailbox, grantedQoS)
 
 				// Store subscription in persistent session
 				if err := b.persistentSessionMgr.AddSubscription(clientID, sub.Filter, grantedQoS); err != nil {
@@ -1635,28 +1341,12 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 					QoS:      int(grantedQoS),
 				})
 
-				// Create route for cluster
-				newRoute := &clusterpb.Route{
-					Topic:       sub.Filter,
-					NodeIds:     []string{b.nodeID},
-					SharedGroup: sharedGroup,
-				}
-				newRoutes = append(newRoutes, newRoute)
-				log.Printf("[DEBUG] Added route for cluster: Topic=%s, NodeID=%s", sub.Filter, b.nodeID)
+				sub.Qos = grantedQoS
+				accepted = append(accepted, sub)
 
 				// Return the granted QoS level
 				reasonCodes = append(reasonCodes, grantedQoS)
 				log.Printf("[DEBUG] Added reason code: %d for subscription %d", grantedQoS, i+1)
-			}
-
-			// Register these routes with the cluster (role-aware, wildcard-aware).
-			if b.cluster != nil {
-				log.Printf("[DEBUG] Registering %d routes with cluster", len(newRoutes))
-				for _, r := range newRoutes {
-					b.cluster.RegisterRoute(r.Topic, b.nodeID)
-				}
-			} else {
-				log.Printf("[DEBUG] No cluster manager - skipping route registration")
 			}
 
 			log.Printf("[DEBUG] Preparing SUBACK response - PacketID: %d, ReasonCodes: %v", pk.PacketID, reasonCodes)
@@ -1675,7 +1365,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 				log.Printf("[DEBUG] SUBACK sent successfully to client %s", clientID)
 
 				// Send retained messages for each subscription
-				go b.sendRetainedMessages(sessionMailbox, pk.Filters)
+				b.sendRetainedMessages(clientID, sessionMailbox, accepted)
 			}
 
 		case packets.Publish:
@@ -1686,7 +1376,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			}
 
 			// SECURITY FIX: Validate topic name (empty topics not allowed)
-			if pk.TopicName == "" {
+			if pk.TopicName == "" && !(negotiatedVersion == 5 && pk.Properties.TopicAliasFlag && pk.Properties.TopicAlias > 0) {
 				log.Printf("[ERROR] PUBLISH from client %s has empty topic name. Protocol violation.", clientID)
 				if pk.FixedHeader.Qos > 0 {
 					var respType byte = packets.Puback
@@ -1811,12 +1501,16 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			// Use validated QoS level
 			publishQoS := pk.FixedHeader.Qos
 
-			skipProcessing := false
-			if publishQoS == 1 {
-				if isDuplicate := b.markAndCheckDuplicate(clientID, pk.PacketID); isDuplicate {
-					log.Printf("[DEBUG] Detected duplicate QoS1 publish from client %s with PacketID %d, suppressing reprocessing.", clientID, pk.PacketID)
-					skipProcessing = true
+			// A QoS 1 identifier is reusable immediately after PUBACK. For QoS 2
+			// a duplicate before PUBREL only gets another PUBREC (MQTT-4.3.3-2).
+			if publishQoS == 2 && persistentSession.HasInboundQoS2(pk.PacketID) {
+				if err := writePacket(conn, &packets.Packet{
+					FixedHeader:     packets.FixedHeader{Type: packets.Pubrec},
+					ProtocolVersion: negotiatedVersion, PacketID: pk.PacketID,
+				}); err != nil {
+					return
 				}
+				continue
 			}
 
 			// Handle MQTT 5.0 topic aliases
@@ -1967,39 +1661,25 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 				continue
 			}
 
-			// Send acknowledgment back to publisher as early as possible for QoS 1/2
-			if publishQoS == 1 {
-				log.Printf("[DEBUG] About to send acknowledgment for QoS %d, PacketID %d to client %s", publishQoS, pk.PacketID, clientID)
-				resp := packets.Packet{
-					FixedHeader: packets.FixedHeader{Type: packets.Puback},
-					PacketID:    pk.PacketID,
-				}
-				if err := writePacket(conn, &resp); err != nil {
-					log.Printf("[ERROR] Failed to write PUBACK for PacketID %d to client %s: %v", pk.PacketID, clientID, err)
-					return
-				}
-				log.Printf("[DEBUG] PUBACK sent successfully for PacketID %d to client %s", pk.PacketID, clientID)
-			} else if publishQoS == 2 {
-				log.Printf("[DEBUG] About to send acknowledgment for QoS %d, PacketID %d to client %s", publishQoS, pk.PacketID, clientID)
-				resp := packets.Packet{
-					FixedHeader: packets.FixedHeader{Type: packets.Pubrec},
-					PacketID:    pk.PacketID,
-				}
-				if err := writePacket(conn, &resp); err != nil {
-					log.Printf("[ERROR] Failed to write PUBREC for PacketID %d to client %s: %v", pk.PacketID, clientID, err)
-					return
-				}
-				log.Printf("[DEBUG] PUBREC sent successfully for PacketID %d to client %s", pk.PacketID, clientID)
+			// Process in wire order before acknowledging ownership. Fan-out uses
+			// non-blocking mailboxes, so a slow reader cannot stall this loop.
+			if err := b.processPublish(clientID, resolvedTopic, pk.Payload, publishQoS, pk.FixedHeader.Retain, userProperties, responseTopic, correlationData, contentType); err != nil {
+				log.Printf("Publish failed for %s: %v", clientID, err)
+				return
 			}
-
-			// Dispatch remaining publish processing asynchronously so we can continue reading packets quickly.
-			payloadCopy := append([]byte(nil), pk.Payload...)
-			userPropsCopy := copyUserProperties(userProperties)
-			correlationCopy := append([]byte(nil), correlationData...)
-			retainFlag := pk.FixedHeader.Retain
-
-			if !skipProcessing {
-				go b.processPublishPostAck(clientID, resolvedTopic, payloadCopy, publishQoS, retainFlag, userPropsCopy, responseTopic, correlationCopy, contentType)
+			if publishQoS > 0 {
+				ack := byte(packets.Puback)
+				if publishQoS == 2 {
+					if err := b.persistentSessionMgr.SetInboundQoS2(persistentSession, pk.PacketID, true); err != nil {
+						log.Printf("Saving QoS 2 receipt: %v", err)
+						return
+					}
+					ack = packets.Pubrec
+				}
+				err = writePacket(conn, &packets.Packet{
+					FixedHeader:     packets.FixedHeader{Type: ack},
+					ProtocolVersion: negotiatedVersion, PacketID: pk.PacketID,
+				})
 			}
 
 		case packets.Puback:
@@ -2024,6 +1704,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			log.Printf("Client %s sent PUBACK for packet ID %d", clientID, pk.PacketID)
 			if b.persistentSessionMgr != nil {
 				b.persistentSessionMgr.RemoveInflight(clientID, pk.PacketID, 1)
+				b.drainOffline(persistentSession)
 			}
 
 		case packets.Pubrec:
@@ -2069,7 +1750,10 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 				return
 			}
 
-			// QoS 2 publish release from client - send PUBCOMP response
+			if err := b.persistentSessionMgr.SetInboundQoS2(persistentSession, pk.PacketID, false); err != nil {
+				log.Printf("Saving QoS 2 release: %v", err)
+				return
+			}
 			log.Printf("Client %s sent PUBREL for packet ID %d", clientID, pk.PacketID)
 			resp := packets.Packet{
 				FixedHeader: packets.FixedHeader{Type: packets.Pubcomp},
@@ -2095,6 +1779,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			log.Printf("Client %s sent PUBCOMP for packet ID %d", clientID, pk.PacketID)
 			if b.persistentSessionMgr != nil {
 				b.persistentSessionMgr.RemoveInflight(clientID, pk.PacketID, 2)
+				b.drainOffline(persistentSession)
 			}
 
 		case packets.Pingreq:
@@ -2146,7 +1831,6 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			log.Printf("[DEBUG] Processing UNSUBSCRIBE for client %s with session mailbox: %p", clientID, sessionMailbox)
 
 			var reasonCodes []byte
-			var removedRoutes []*clusterpb.Route
 
 			for i, sub := range pk.Filters {
 				topicFilter := sub.Filter
@@ -2160,7 +1844,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 				}
 
 				// Remove subscription from topic store
-				b.topics.Unsubscribe(topicFilter, sessionMailbox)
+				b.unsubscribe(topicFilter, sessionMailbox)
 				log.Printf("[DEBUG] Removed subscription from topic store: Client=%s, Topic=%s", clientID, topicFilter)
 
 				// Remove subscription from persistent session
@@ -2180,27 +1864,9 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 					QoS:      0,
 				})
 
-				// Create route removal for cluster
-				removedRoute := &clusterpb.Route{
-					Topic:   topicFilter,
-					NodeIds: []string{b.nodeID},
-				}
-				removedRoutes = append(removedRoutes, removedRoute)
-				log.Printf("[DEBUG] Marked route for removal from cluster: Topic=%s, NodeID=%s", topicFilter, b.nodeID)
-
 				// Success
 				reasonCodes = append(reasonCodes, 0x00) // No error
 				log.Printf("[DEBUG] Added success reason code for unsubscription %d", i+1)
-			}
-
-			// Unregister routes from the cluster.
-			if b.cluster != nil && len(removedRoutes) > 0 {
-				log.Printf("[DEBUG] Unregistering %d routes from cluster", len(removedRoutes))
-				for _, route := range removedRoutes {
-					b.cluster.UnregisterRoute(route.Topic, b.nodeID)
-				}
-			} else {
-				log.Printf("[DEBUG] No cluster manager - skipping route removal")
 			}
 
 			log.Printf("[DEBUG] Preparing UNSUBACK response - PacketID: %d, ReasonCodes: %v", pk.PacketID, reasonCodes)
@@ -2220,27 +1886,7 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 			}
 
 		case packets.Disconnect:
-			log.Printf("Client %s sent DISCONNECT.", clientID)
-			receivedDisconnectPacket = true // Mark that we received a proper DISCONNECT packet
-			// Handle graceful disconnect for persistent sessions
-			if err := b.persistentSessionMgr.DisconnectSession(clientID, true); err != nil {
-				log.Printf("[ERROR] Failed to handle graceful disconnect for %s: %v", clientID, err)
-			}
-			// Remove delivery callback
-			b.offlineMessageMgr.RemoveDeliveryCallback(clientID)
-			// Clean up topic alias manager
-			b.mu.Lock()
-			delete(b.topicAliasManagers, clientID)
-			b.mu.Unlock()
-			log.Printf("[DEBUG] Topic alias manager removed for client %s", clientID)
-
-			// Unregister from actor system
-			b.fireClientDisconnected(connCtx, clientID, "client sent DISCONNECT")
-			b.unregisterSession(clientID)
-			log.Printf("Client %s disconnected (graceful: %t).", clientID, true)
-
-			// Close the connection immediately after graceful disconnect
-			conn.Close()
+			receivedDisconnectPacket = true
 			return
 
 		default:
@@ -2253,67 +1899,13 @@ func (b *Broker) handleConnection(ctx context.Context, conn net.Conn) {
 		}
 	}
 
-	if clientID != "" {
-		// Check if this was an unexpected disconnection (not graceful)
-		// Only consider it graceful if we received a proper DISCONNECT packet
-		// EOF and other errors indicate unexpected disconnection
-		isGracefulDisconnect := receivedDisconnectPacket
-
-		// Handle disconnection for persistent sessions
-		if disconnectErr := b.persistentSessionMgr.DisconnectSession(clientID, isGracefulDisconnect); disconnectErr != nil {
-			log.Printf("[ERROR] Failed to handle disconnect for %s: %v", clientID, disconnectErr)
-		}
-
-		// Remove delivery callback
-		b.offlineMessageMgr.RemoveDeliveryCallback(clientID)
-
-		// Clean up topic alias manager
-		b.mu.Lock()
-		delete(b.topicAliasManagers, clientID)
-		b.mu.Unlock()
-		log.Printf("[DEBUG] Topic alias manager removed for client %s", clientID)
-
-		// Unregister from actor system
-		b.fireClientDisconnected(connCtx, clientID, "connection closed")
-		b.unregisterSession(clientID)
-		log.Printf("Client %s disconnected (graceful: %t).", clientID, isGracefulDisconnect)
-	}
 }
 
-func (b *Broker) registerSession(ctx context.Context, clientID string, conn net.Conn, protocolVersion byte, persistentSession *persistent.PersistentSession) *actor.Mailbox {
-	if oldMb, err := b.sessions.Get(clientID); err == nil {
-		log.Printf("Client %s is reconnecting, performing session takeover.", clientID)
-		// Session takeover: The old session actor will eventually stop when it tries to
-		// write to its old TCP connection. We need to:
-		// 1. Remove old subscriptions from topic store (they point to the old mailbox)
-		// 2. Remove old session from storage
-		// 3. Create new session with new connection
-		// 4. Subscriptions will be restored later using persistent session data
-
-		oldMailbox, ok := oldMb.(*actor.Mailbox)
-		if ok {
-			// Send a stop message to the old actor for graceful shutdown
-			oldMailbox.Send(session.Stop{})
-			log.Printf("[DEBUG] Sent stop message to old session for client %s", clientID)
-
-			// Remove any stale subscriptions that still reference the old mailbox
-			removed := b.topics.RemoveAllSubscriptions(oldMailbox)
-			if len(removed) > 0 {
-				log.Printf("[DEBUG] Removed %d stale subscriptions for client %s during session takeover", len(removed), clientID)
-			}
-		}
-
-		// Remove old session from storage so we can register the new one
-		b.sessions.Delete(clientID)
-		log.Printf("[DEBUG] Removed old session from storage for client %s", clientID)
-
-		// Fall through to create a new session with the new connection
-	}
-
+func (b *Broker) registerSession(ctx context.Context, clientID string, conn net.Conn, protocolVersion byte) *actor.Mailbox {
 	log.Printf("Registering new session for client %s", clientID)
 	sess := session.New(clientID, conn)
 	sess.SetProtocolVersion(protocolVersion)
-	sess.SetWriteTimeout(b.WriteTimeout)
+	// clientConn serializes deadlines for both PUBLISH and control packets.
 	mb := actor.NewMailbox(b.MailboxSize)
 
 	spec := supervisor.Spec{
@@ -2326,24 +1918,6 @@ func (b *Broker) registerSession(ctx context.Context, clientID string, conn net.
 
 	b.sessions.Set(clientID, mb)
 	return mb
-}
-
-func (b *Broker) unregisterSession(clientID string) {
-	if mb, err := b.sessions.Get(clientID); err == nil {
-		if mailbox, ok := mb.(*actor.Mailbox); ok {
-			removed := b.topics.RemoveAllSubscriptions(mailbox)
-			if len(removed) > 0 {
-				log.Printf("[DEBUG] Removed %d subscriptions for client %s during session cleanup", len(removed), clientID)
-			}
-		}
-	}
-	b.sessions.Delete(clientID)
-
-	b.mu.Lock()
-	delete(b.processedQoS1, clientID)
-	b.mu.Unlock()
-
-	b.removeConnection(clientID)
 }
 
 // recordConnection stores live connection metadata for an online client. It is
@@ -2374,13 +1948,11 @@ func (b *Broker) recordConnection(clientID, username string, conn net.Conn, keep
 	b.connMu.Unlock()
 }
 
-// removeConnection drops the live-connection record for a client (on disconnect)
-// and releases the connection slot reserved at connect time.
+// removeConnection drops the connection metadata. The reader owns the slot.
 func (b *Broker) removeConnection(clientID string) {
 	b.connMu.Lock()
 	delete(b.connections, clientID)
 	b.connMu.Unlock()
-	atomic.AddInt64(&b.activeConns, -1)
 }
 
 // reserveConnectionSlot atomically claims one live-connection slot, respecting
@@ -2388,6 +1960,7 @@ func (b *Broker) removeConnection(clientID string) {
 // reached. A negative or zero MaxConnections disables the limit.
 func (b *Broker) reserveConnectionSlot() bool {
 	if b.MaxConnections <= 0 {
+		atomic.AddInt64(&b.activeConns, 1)
 		return true
 	}
 	for {
@@ -2413,7 +1986,7 @@ func (b *Broker) connectionUsername(clientID string) string {
 }
 
 // fireClientDisconnected notifies the hook chain of a client disconnect. It is
-// called BEFORE unregisterSession so the live connection metadata (and thus the
+// called before removing connection metadata so the live connection metadata (and thus the
 // username/peer) is still readable. It is a no-op if the hook chain is unset.
 func (b *Broker) fireClientDisconnected(ctx context.Context, clientID, reason string) {
 	if b.hooks == nil {
@@ -2437,52 +2010,13 @@ func (b *Broker) fireClientDisconnected(ctx context.Context, clientID, reason st
 	})
 }
 
-// markAndCheckDuplicate records a QoS1/2 publish packet ID and reports whether it
-// is a duplicate within the sliding de-duplication window.
-func (b *Broker) markAndCheckDuplicate(clientID string, packetID uint16) bool {
-	if packetID == 0 {
-		return false
-	}
-
-	now := time.Now()
-
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	clientMap, ok := b.processedQoS1[clientID]
-	if !ok {
-		clientMap = make(map[uint16]time.Time)
-		b.processedQoS1[clientID] = clientMap
-	}
-
-	if ts, exists := clientMap[packetID]; exists {
-		if now.Sub(ts) < qosDuplicateWindow {
-			clientMap[packetID] = now
-			return true
-		}
-	}
-
-	clientMap[packetID] = now
-
-	// Cleanup old entries opportunistically to keep memory bounded
-	for id, ts := range clientMap {
-		if now.Sub(ts) >= qosDuplicateWindow {
-			delete(clientMap, id)
-		}
-	}
-
-	return false
-}
-
-// processPublishPostAck performs publish processing that can happen after acknowledgments are sent.
-func (b *Broker) processPublishPostAck(clientID, resolvedTopic string, payload []byte, publishQoS byte, retain bool, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) {
+// processPublish runs routing and queue updates on the publishing connection.
+func (b *Broker) processPublish(clientID, resolvedTopic string, payload []byte, publishQoS byte, retain bool, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) error {
 	if retain {
 		log.Printf("[DEBUG] PUBLISH with RETAIN flag from client %s to topic %s", clientID, resolvedTopic)
 		ctx := context.Background()
 		if err := b.retainer.StoreRetainedWithProperties(ctx, resolvedTopic, payload, publishQoS, clientID, userProperties); err != nil {
-			log.Printf("[ERROR] Failed to store retained message: %v", err)
-		} else {
-			log.Printf("[INFO] Stored retained message for topic %s (payload size: %d)", resolvedTopic, len(payload))
+			return fmt.Errorf("store retained message: %w", err)
 		}
 	}
 
@@ -2494,9 +2028,7 @@ func (b *Broker) processPublishPostAck(clientID, resolvedTopic string, payload [
 
 	// Queue message for offline subscribers
 	matcher := &persistent.BasicTopicMatcher{}
-	if err := b.offlineMessageMgr.QueueMessageForOfflineClients(resolvedTopic, payload, publishQoS, retain, matcher); err != nil {
-		log.Printf("[ERROR] Failed to queue message for offline clients: %v", err)
-	}
+	return b.offlineMessageMgr.QueueMessageForOfflineClients(resolvedTopic, payload, publishQoS, retain, matcher)
 }
 
 // publishAckProperties converts hook-provided user properties into MQTT v5
@@ -2517,54 +2049,20 @@ func publishAckProperties(props map[string][]byte) packets.Properties {
 	return packets.Properties{User: user}
 }
 
-func copyUserProperties(props map[string][]byte) map[string][]byte {
-	if len(props) == 0 {
-		return nil
-	}
-	cloned := make(map[string][]byte, len(props))
-	for k, v := range props {
-		if v == nil {
-			cloned[k] = nil
-			continue
-		}
-		cp := make([]byte, len(v))
-		copy(cp, v)
-		cloned[k] = cp
-	}
-	return cloned
-}
-
-// routePublishWithUserProperties sends a message with user properties to all local and remote subscribers of a topic.
-func (b *Broker) routePublishWithUserProperties(topicName string, payload []byte, publishQoS byte, userProperties map[string][]byte) {
-	// Route to local subscribers
-	b.RouteToLocalSubscribersWithUserProperties(topicName, payload, publishQoS, userProperties)
-
-	// Route to remote subscribers if clustering is enabled.
-	if b.cluster != nil {
-		b.cluster.RouteRemote(topicName, payload, publishQoS)
-	}
-}
-
-// routePublishWithRequestResponse sends a message with request-response properties to all local and remote subscribers of a topic.
 func (b *Broker) routePublishWithRequestResponse(topicName string, payload []byte, publishQoS byte, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) {
-	// Route to local subscribers
-	b.RouteToLocalSubscribersWithFullProperties(topicName, payload, publishQoS, userProperties, responseTopic, correlationData, contentType)
-
-	// Route to remote subscribers if clustering is enabled.
-	if b.cluster != nil {
-		b.cluster.RouteRemote(topicName, payload, publishQoS)
+	pub := cluster.Publication{
+		Topic: topicName, Payload: payload, QoS: publishQoS, UserProperties: userProperties,
+		ResponseTopic: responseTopic, CorrelationData: correlationData, ContentType: contentType,
 	}
+	var groups map[string]bool
+	if b.cluster != nil {
+		groups = b.cluster.RoutePublication(pub)
+	}
+	b.deliverPublication(pub, groups)
 }
 
-// routePublish sends a message to all local and remote subscribers of a topic.
 func (b *Broker) routePublish(topicName string, payload []byte, publishQoS byte) {
-	// Route to local subscribers
-	b.RouteToLocalSubscribersWithQoS(topicName, payload, publishQoS)
-
-	// Route to remote subscribers if clustering is enabled.
-	if b.cluster != nil {
-		b.cluster.RouteRemote(topicName, payload, publishQoS)
-	}
+	b.routePublishWithRequestResponse(topicName, payload, publishQoS, nil, "", nil, "")
 }
 
 // deliverToSubscriber routes a single message to one subscriber's mailbox.
@@ -2597,11 +2095,15 @@ func (b *Broker) deliverToSubscriber(sub *topic.Subscription, msg session.Publis
 		if pid, err := b.persistentSessionMgr.NextPacketID(sub.ClientID); err == nil {
 			msg.PacketID = pid
 			if storeErr := b.persistentSessionMgr.StoreOutboundInflight(sub.ClientID, &persistent.InflightMessage{
-				PacketID: pid,
-				Topic:    msg.Topic,
-				Payload:  msg.Payload,
-				QoS:      msg.QoS,
-				Retain:   msg.Retain,
+				PacketID:        pid,
+				Topic:           msg.Topic,
+				Payload:         msg.Payload,
+				QoS:             msg.QoS,
+				Retain:          msg.Retain,
+				UserProperties:  msg.UserProperties,
+				ResponseTopic:   msg.ResponseTopic,
+				CorrelationData: msg.CorrelationData,
+				ContentType:     msg.ContentType,
 			}); storeErr == nil {
 				// Hand the message to the subscriber's mailbox without blocking.
 				// On a full mailbox the inflight entry remains for retry, so we do
@@ -2640,17 +2142,8 @@ func (b *Broker) onDeliverDrop(clientID, topic string, qos byte, reason string) 
 	})
 }
 
-// redeliver re-sends an unacknowledged QoS 1/2 inflight message to its
-// subscriber's session mailbox. It is invoked by the persistent session
-// manager's retry routine. The inflight entry is left in place until the client
-// acknowledges; a full mailbox returns an error so the manager keeps it queued
-// for the next retry cycle.
-//
-// Note: for a QoS 2 message whose PUBREL has already been sent (PubrelSent), the
-// spec calls for resending PUBREL rather than PUBLISH. The session actor only
-// emits PUBLISH today, so we resend the PUBLISH with the same PacketID; MQTT
-// clients converge correctly on the subsequent PUBREC/PUBREL/PUBCOMP exchange.
-func (b *Broker) redeliver(clientID string, topic string, payload []byte, qos byte, retain bool, packetID uint16) error {
+// redeliver resumes the original transaction at its current handshake phase.
+func (b *Broker) redeliver(clientID string, pending persistent.InflightMessage) error {
 	mb, err := b.sessions.Get(clientID)
 	if err != nil {
 		return fmt.Errorf("no session for %s: %w", clientID, err)
@@ -2659,12 +2152,16 @@ func (b *Broker) redeliver(clientID string, topic string, payload []byte, qos by
 	if !ok {
 		return fmt.Errorf("session for %s is not a mailbox", clientID)
 	}
-	msg := session.Publish{
-		Topic:    topic,
-		Payload:  payload,
-		QoS:      qos,
-		Retain:   retain,
-		PacketID: packetID,
+	var msg any
+	if pending.PubrelSent {
+		msg = session.Pubrel{PacketID: pending.PacketID}
+	} else {
+		msg = session.Publish{
+			Topic: pending.Topic, Payload: pending.Payload,
+			QoS: pending.QoS, Retain: pending.Retain, Dup: true, PacketID: pending.PacketID,
+			UserProperties: pending.UserProperties, ResponseTopic: pending.ResponseTopic,
+			CorrelationData: pending.CorrelationData, ContentType: pending.ContentType,
+		}
 	}
 	if !mailbox.SendNoWait(msg) {
 		return fmt.Errorf("mailbox full for %s", clientID)
@@ -2730,11 +2227,22 @@ func (b *Broker) RouteToLocalSubscribersWithRequestResponse(topicName string, pa
 // - correlationData: MQTT 5.0 correlation data for request-response pattern.
 // - contentType: MQTT 5.0 Content Type property (empty means absent).
 func (b *Broker) RouteToLocalSubscribersWithFullProperties(topicName string, payload []byte, publishQoS byte, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) {
+	b.deliverPublication(cluster.Publication{
+		Topic: topicName, Payload: payload, QoS: publishQoS, UserProperties: userProperties,
+		ResponseTopic: responseTopic, CorrelationData: correlationData, ContentType: contentType,
+	}, nil)
+}
+
+// deliverPublication selects each mailbox once, including ordinary subscribers
+// when the shared group was assigned to a different node.
+func (b *Broker) deliverPublication(pub cluster.Publication, groups map[string]bool) {
+	topicName, payload, publishQoS := pub.Topic, pub.Payload, pub.QoS
+	userProperties, responseTopic, correlationData, contentType := pub.UserProperties, pub.ResponseTopic, pub.CorrelationData, pub.ContentType
 	// Process message through rule engine first
 	headers := make(map[string]string)
 	for k, v := range userProperties {
 		if len(v) > 0 {
-			headers[k] = string(v[0])
+			headers[k] = string(v)
 		}
 	}
 	b.processMessageThroughRuleEngine(topicName, payload, publishQoS, "", headers)
@@ -2742,7 +2250,12 @@ func (b *Broker) RouteToLocalSubscribersWithFullProperties(topicName string, pay
 	// Process message through data integration engine
 	b.processMessageThroughIntegration(topicName, payload, publishQoS, "", headers)
 
-	subscribers := b.topics.GetSubscribers(topicName)
+	var subscribers []*topic.Subscription
+	if groups == nil {
+		subscribers = b.topics.GetSubscribers(topicName)
+	} else {
+		subscribers = b.topics.GetSubscribersForGroups(topicName, groups)
+	}
 	if len(subscribers) == 0 {
 		b.hooks.MessageDropped(context.Background(), &hooks.MessageDroppedCtx{
 			Topic: topicName, QoS: int(publishQoS), Reason: "no subscribers",
@@ -2856,30 +2369,10 @@ func (b *Broker) RouteToLocalSubscribers(topicName string, payload []byte) {
 // set of shared groups, only those groups (plus ordinary subscribers) may be
 // delivered here. Other local groups were assigned to other target nodes.
 func (b *Broker) RouteToLocalSharedSubscribers(topicName string, payload []byte, publishQoS byte, groups map[string]bool) {
-	b.processMessageThroughRuleEngine(topicName, payload, publishQoS, "", nil)
-
-	subscribers := b.topics.GetSubscribersForGroups(topicName, groups)
-	if len(subscribers) == 0 {
-		b.hooks.MessageDropped(context.Background(), &hooks.MessageDroppedCtx{
-			Topic: topicName, QoS: int(publishQoS), Reason: "no subscribers",
-		})
-	} else {
-		b.hooks.MessageDelivered(context.Background(), &hooks.MessageCtx{
-			Topic: topicName, QoS: int(publishQoS), Payload: payload, Size: len(payload),
-		})
-		for _, sub := range subscribers {
-			effectiveQoS := publishQoS
-			if sub.QoS < publishQoS {
-				effectiveQoS = sub.QoS
-			}
-			msg := session.Publish{
-				Topic:   topicName,
-				Payload: payload,
-				QoS:     effectiveQoS,
-			}
-			b.deliverToSubscriber(sub, msg)
-		}
+	if groups == nil {
+		groups = map[string]bool{}
 	}
+	b.deliverPublication(cluster.Publication{Topic: topicName, Payload: payload, QoS: publishQoS}, groups)
 }
 
 // localLoad reports this node's live connection counts for the load table.
@@ -3018,14 +2511,7 @@ func readPacket(r *bufio.Reader, negotiatedVersion byte) (*packets.Packet, error
 
 // writePacket encodes and writes a packet to a connection.
 func writePacket(w io.Writer, pk *packets.Packet) error {
-	// Add mutex to prevent race conditions
-	lock, err := getConnLock(w)
-	if err != nil {
-		return err
-	}
-	lock.Lock()
-	defer lock.Unlock()
-
+	var err error
 	var buf bytes.Buffer
 	switch pk.FixedHeader.Type {
 	case packets.Connack:
@@ -3062,26 +2548,8 @@ func writePacket(w io.Writer, pk *packets.Packet) error {
 	return err
 }
 
-var connLocks = make(map[net.Conn]*sync.Mutex)
-var connLocksMutex = &sync.Mutex{}
-
-func getConnLock(w io.Writer) (*sync.Mutex, error) {
-	conn, ok := w.(net.Conn)
-	if !ok {
-		return nil, fmt.Errorf("writer is not a net.Conn")
-	}
-	connLocksMutex.Lock()
-	defer connLocksMutex.Unlock()
-	lock, ok := connLocks[conn]
-	if !ok {
-		lock = &sync.Mutex{}
-		connLocks[conn] = lock
-	}
-	return lock, nil
-}
-
 // sendRetainedMessages sends retained messages to a newly subscribed client
-func (b *Broker) sendRetainedMessages(sessionMailbox *actor.Mailbox, filters []packets.Subscription) {
+func (b *Broker) sendRetainedMessages(clientID string, sessionMailbox *actor.Mailbox, filters []packets.Subscription) {
 	if sessionMailbox == nil {
 		return
 	}
@@ -3124,7 +2592,7 @@ func (b *Broker) sendRetainedMessages(sessionMailbox *actor.Mailbox, filters []p
 			}
 
 			// Send to subscriber's mailbox
-			sessionMailbox.Send(pubMsg)
+			b.deliverToSubscriber(&topic.Subscription{ClientID: clientID, Mailbox: sessionMailbox, QoS: effectiveQoS}, pubMsg)
 
 			log.Printf("[INFO] Sent retained message to subscriber: topic=%s, payload_size=%d, qos=%d",
 				retainedMsg.Topic, len(retainedMsg.Payload), effectiveQoS)
@@ -3298,7 +2766,7 @@ func (b *Broker) GetConnections() []admin.ConnectionInfo {
 	for _, meta := range metas {
 		var subsCount int
 		if ps := b.persistentSessionMgr.GetSession(meta.ClientID); ps != nil {
-			subsCount = len(ps.Subscriptions)
+			subsCount = ps.SubscriptionCount()
 		}
 
 		connectedAt := meta.ConnectedAt
@@ -3400,36 +2868,19 @@ func (b *Broker) DisconnectClient(clientID string) error {
 		return fmt.Errorf("client %s is not currently connected", clientID)
 	}
 
-	if meta.Conn != nil {
-		_ = meta.Conn.Close()
-	}
-
-	if err := b.persistentSessionMgr.DisconnectSession(clientID, false); err != nil {
-		log.Printf("[WARN] Failed to mark session disconnected for %s: %v", clientID, err)
-	}
-
-	b.fireClientDisconnected(context.Background(), clientID, "disconnected by admin")
-	b.unregisterSession(clientID)
-	b.removeConnection(clientID)
-	return nil
+	// Closing the transport wakes the packet reader, which owns all cleanup.
+	return meta.Conn.Close()
 }
 
-// KickoutSession kicks out a session by client ID
+// KickoutSession closes the client's current transport, if any.
 func (b *Broker) KickoutSession(clientID string) error {
-	log.Printf("[INFO] Kickout request for session: %s", clientID)
-
 	b.connMu.RLock()
-	meta, ok := b.connections[clientID]
+	meta := b.connections[clientID]
 	b.connMu.RUnlock()
-
-	if ok && meta.Conn != nil {
-		_ = meta.Conn.Close()
+	if meta == nil {
+		return nil
 	}
-
-	b.fireClientDisconnected(context.Background(), clientID, "kicked out")
-	b.unregisterSession(clientID)
-	b.removeConnection(clientID)
-	return nil
+	return meta.Conn.Close()
 }
 
 // GetNodeInfo returns current node information

@@ -77,47 +77,42 @@ func (omm *OfflineMessageManager) DeliverOfflineMessages(clientID string) error 
 	}
 
 	session := value.(*PersistentSession)
+	// Serialize drains without holding the session state lock across callbacks.
+	// The broker callback allocates packet IDs and records outbound state.
+	session.replayMu.Lock()
+	defer session.replayMu.Unlock()
 	session.mu.Lock()
 	defer session.mu.Unlock()
-
-	if !session.Connected {
-		return fmt.Errorf("client %s is not connected", clientID)
-	}
-
-	// Deliver all queued messages
-	deliveredCount := 0
-	for _, msg := range session.MessageQueue {
-		// Check if message has expired
-		if msg.ExpiryTime != nil && time.Now().After(*msg.ExpiryTime) {
-			log.Printf("[DEBUG] Skipping expired message for client %s: topic=%s", clientID, msg.Topic)
-			continue
+	for len(session.MessageQueue) > 0 {
+		if !session.Connected {
+			return fmt.Errorf("client %s is not connected", clientID)
 		}
-
-		// Deliver message
-		if err := callback(clientID, msg.Topic, msg.Payload, msg.QoS, msg.Retain); err != nil {
-			log.Printf("[ERROR] Failed to deliver offline message to client %s: %v", clientID, err)
-			return err
+		msg := session.MessageQueue[0]
+		if msg.ExpiryTime == nil || time.Now().Before(*msg.ExpiryTime) {
+			err := func() error {
+				session.mu.Unlock()
+				defer session.mu.Lock()
+				return callback(clientID, msg.Topic, msg.Payload, msg.QoS, msg.Retain)
+			}()
+			if err != nil {
+				return err
+			}
 		}
-
-		deliveredCount++
+		// Expiry cleanup may have removed this message during delivery.
+		if len(session.MessageQueue) > 0 && session.MessageQueue[0] == msg {
+			session.MessageQueue[0] = nil
+			session.MessageQueue = session.MessageQueue[1:]
+			session.dirty = true
+		}
 	}
-
-	// Clear message queue after successful delivery
 	session.MessageQueue = nil
-
-	// Save session state if persistent (session.mu is held by this function).
 	if !session.CleanSession {
-		if err := omm.sessionManager.saveSessionLocked(session); err != nil {
-			log.Printf("[ERROR] Failed to save session after delivering offline messages for %s: %v", clientID, err)
-		}
+		return omm.sessionManager.saveSessionLocked(session)
 	}
-
-	log.Printf("[INFO] Delivered %d offline messages to client %s", deliveredCount, clientID)
 	return nil
 }
 
 // QueueMessageForOfflineClients queues a message for all matching offline clients
-
 func (omm *OfflineMessageManager) QueueMessageForOfflineClients(topic string, payload []byte, qos byte, retain bool, matcher TopicMatcher) error {
 	queuedCount := 0
 
@@ -133,24 +128,25 @@ func (omm *OfflineMessageManager) QueueMessageForOfflineClients(topic string, pa
 		}
 
 		// Skip clean sessions
-		if session.CleanSession {
+		if session.CleanSession || session.expired(time.Now()) {
 			session.mu.RUnlock()
 			return true
 		}
 
 		// Check if client has matching subscription
 		hasMatchingSubscription := false
-		for subTopic := range session.Subscriptions {
+		var granted byte
+		for subTopic, subQoS := range session.Subscriptions {
 			if matcher.Matches(topic, subTopic) {
 				hasMatchingSubscription = true
-				break
+				granted = max(granted, subQoS)
 			}
 		}
 
 		session.mu.RUnlock()
 
 		if hasMatchingSubscription {
-			if err := omm.sessionManager.QueueMessage(clientID, topic, payload, qos, retain); err != nil {
+			if err := omm.sessionManager.QueueMessage(clientID, topic, payload, min(qos, granted), retain); err != nil {
 				log.Printf("[ERROR] Failed to queue message for offline client %s: %v", clientID, err)
 			} else {
 				queuedCount++
