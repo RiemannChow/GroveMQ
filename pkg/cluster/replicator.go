@@ -42,6 +42,13 @@ func NewReplicatingStore(inner storage.Store, kind string, put func(kind, key st
 	return &ReplicatingStore{inner: inner, kind: kind, put: put, del: del}
 }
 
+// SessionJournal exposes the underlying local journal. Only checkpoints
+// are replicated, never individual log records.
+func (r *ReplicatingStore) SessionJournal() storage.SessionJournal {
+	j, _ := r.inner.(storage.SessionJournal)
+	return j
+}
+
 // Get delegates to the wrapped store.
 func (r *ReplicatingStore) Get(key string) (any, error) { return r.inner.Get(key) }
 

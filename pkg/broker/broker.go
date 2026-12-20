@@ -286,6 +286,9 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 	// Create persistent session manager
 	persistentConfig := persistent.DefaultConfig()
 	sessionMgr := persistent.NewSessionManager(sessionStore, persistentConfig)
+	if err := sessionMgr.RecoveryError(); err != nil {
+		log.Fatalf("Cannot recover sessions: %v", err)
+	}
 
 	// Create offline message manager
 	offlineMgr := persistent.NewOfflineMessageManager(sessionMgr)
@@ -1707,7 +1710,10 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 			// our QoS 1 outbound PUBLISH, so clear it from inflight.
 			log.Printf("Client %s sent PUBACK for packet ID %d", clientID, pk.PacketID)
 			if b.persistentSessionMgr != nil {
-				b.persistentSessionMgr.RemoveInflight(clientID, pk.PacketID, 1)
+				if err := b.persistentSessionMgr.RemoveInflight(clientID, pk.PacketID, 1); err != nil {
+					log.Printf("Persist outbound handshake: %v", err)
+					return
+				}
 				b.drainPending(persistentSession, sessionMailbox)
 			}
 
@@ -1733,7 +1739,10 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 			// message so retries resend PUBREL rather than the full PUBLISH.
 			log.Printf("Client %s sent PUBREC for packet ID %d", clientID, pk.PacketID)
 			if b.persistentSessionMgr != nil {
-				b.persistentSessionMgr.MarkInflightPubrelSent(clientID, pk.PacketID)
+				if err := b.persistentSessionMgr.MarkInflightPubrelSent(clientID, pk.PacketID); err != nil {
+					log.Printf("Persist outbound handshake: %v", err)
+					return
+				}
 			}
 			resp := packets.Packet{
 				FixedHeader: packets.FixedHeader{Type: packets.Pubrel, Qos: 1},
@@ -1782,7 +1791,10 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 			// PUBREL, so clear the QoS 2 inflight message.
 			log.Printf("Client %s sent PUBCOMP for packet ID %d", clientID, pk.PacketID)
 			if b.persistentSessionMgr != nil {
-				b.persistentSessionMgr.RemoveInflight(clientID, pk.PacketID, 2)
+				if err := b.persistentSessionMgr.RemoveInflight(clientID, pk.PacketID, 2); err != nil {
+					log.Printf("Persist outbound handshake: %v", err)
+					return
+				}
 				b.drainPending(persistentSession, sessionMailbox)
 			}
 
@@ -2041,7 +2053,10 @@ func (b *Broker) processPublish(clientID, resolvedTopic string, payload []byte, 
 
 	// Queue message for offline subscribers
 	matcher := &persistent.BasicTopicMatcher{}
-	return b.offlineMessageMgr.QueueMessageForOfflineClients(resolvedTopic, payload, publishQoS, retain, matcher)
+	return b.offlineMessageMgr.QueuePublicationForOfflineClients(persistent.QueuedMessage{
+		Topic: resolvedTopic, Payload: payload, QoS: publishQoS, Retain: retain,
+		UserProperties: userProperties, ResponseTopic: responseTopic, CorrelationData: correlationData, ContentType: contentType,
+	}, matcher)
 }
 
 // publishAckProperties converts hook-provided user properties into MQTT v5

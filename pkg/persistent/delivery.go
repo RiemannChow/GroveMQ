@@ -19,25 +19,14 @@ func (sm *SessionManager) Schedule(ps *PersistentSession, incoming *QueuedMessag
 		return errors.New("outbound session is no longer connected")
 	}
 	if incoming != nil {
-		if uint64(len(ps.MessageQueue)) >= sm.config.MaxOfflineMessages {
-			return ErrBacklogFull
+		if err := sm.enqueueLocked(ps, incoming, false); err != nil {
+			return err
 		}
-		incoming.Timestamp = time.Now()
-		if d := sm.config.MessageExpiryInterval; d > 0 {
-			expiry := incoming.Timestamp.Add(d)
-			incoming.ExpiryTime = &expiry
-		}
-		ps.MessageQueue = append(ps.MessageQueue, incoming)
-		ps.dirty = true
 	}
 	for len(ps.MessageQueue) > 0 {
 		head := ps.MessageQueue[0]
 		if head.ExpiryTime == nil || time.Now().Before(*head.ExpiryTime) {
-			m := InflightMessage{
-				Topic: head.Topic, Payload: head.Payload, QoS: head.QoS, Retain: head.Retain,
-				UserProperties: head.UserProperties, ResponseTopic: head.ResponseTopic,
-				CorrelationData: head.CorrelationData, ContentType: head.ContentType,
-			}
+			m := head.outbound()
 			if m.QoS > 0 {
 				if len(ps.InflightQoS1)+len(ps.InflightQoS2) >= int(sm.config.MaxInflightMessages) {
 					return nil
@@ -48,16 +37,28 @@ func (sm *SessionManager) Schedule(ps *PersistentSession, incoming *QueuedMessag
 				}
 				m.PacketID = id
 			}
+			change := sessionChange{Op: "pop"}
+			if m.QoS > 0 {
+				change = sessionChange{Op: "move", ID: m.PacketID}
+			}
+			if err := sm.appendChange(ps, change); err != nil {
+				return err
+			}
 			if !send(m) {
+				// A full mailbox did not consume the head. Roll back the
+				// proposed move by checkpointing the unchanged queue.
+				if sm.journal != nil && !ps.CleanSession {
+					return sm.saveSessionLocked(ps)
+				}
 				return nil
 			}
 			if m.QoS > 0 {
 				ps.trackLocked(&m)
 			}
+		} else if err := sm.appendChange(ps, sessionChange{Op: "pop"}); err != nil {
+			return err
 		}
-		ps.MessageQueue[0] = nil
-		ps.MessageQueue = ps.MessageQueue[1:]
-		ps.dirty = true
+		ps.popHead()
 	}
 	ps.MessageQueue = nil
 	return nil

@@ -689,7 +689,14 @@ func (m *Manager) ApplyStateEntries(ctx context.Context, entries []*clusterpb.St
 			if stateStore == nil {
 				continue
 			}
-			if e.Deleted {
+			if replica, ok := stateStore.(interface {
+				ApplySessionReplica(string, []byte, bool) error
+			}); ok && strings.HasPrefix(e.Key, "session:") {
+				if err := replica.ApplySessionReplica(e.Key, e.Value, e.Deleted); err != nil {
+					log.Printf("Deferring replica %s: %v", e.Key, err)
+					continue
+				}
+			} else if e.Deleted {
 				if err := stateStore.Delete(e.Key); err != nil {
 					log.Printf("Failed to apply session delete for %s: %v", e.Key, err)
 					continue
