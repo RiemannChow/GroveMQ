@@ -86,6 +86,8 @@ type Session struct {
 	// (but not yet dead) TCP connection will therefore fail fast instead of
 	// hanging the session actor indefinitely. 0 disables the deadline.
 	writeTimeout time.Duration
+	// OnWritable is installed before Start. It wakes a queue paused by a full mailbox.
+	OnWritable func()
 }
 
 // New creates a new Session instance.
@@ -290,6 +292,9 @@ func (s *Session) Start(ctx context.Context, mb *actor.Mailbox) error {
 				// Returning an error will cause the supervisor to treat this as a
 				// failure and restart the actor if the strategy allows.
 				return err
+			}
+			if s.OnWritable != nil {
+				s.OnWritable()
 			}
 		case Stop:
 			log.Printf("Stopping session actor for client %s", s.ID)

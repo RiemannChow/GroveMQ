@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -365,7 +366,7 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 	if clusterMgr != nil {
 		// Set the callback for the cluster manager to publish locally,
 		// preserving the originating publish's QoS.
-		clusterMgr.LocalPublicationFunc = b.deliverPublication
+		clusterMgr.LocalPublicationFunc = func(pub cluster.Publication, groups map[string]bool) { b.deliverPublication(pub, groups) }
 		clusterMgr.LocalPublishFunc = b.RouteToLocalSubscribersWithQoS
 		clusterMgr.LocalSharedPublishFunc = b.RouteToLocalSharedSubscribers
 		clusterMgr.LocalLoadFunc = b.localLoad
@@ -1149,15 +1150,12 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 			b.mu.Unlock()
 			log.Printf("[DEBUG] Topic alias manager created for client %s", connectClientID)
 
-			// Set delivery callback for this specific client
-			b.offlineMessageMgr.SetDeliveryCallback(connectClientID, b.deliverOfflineMessage)
-
 			if present {
 				b.persistentSessionMgr.ResumeInflight(persistentSession)
 				for filter, qos := range persistentSession.SubscriptionsSnapshot() {
 					b.subscribe(filter, clientID, sessionMailbox, qos)
 				}
-				b.drainOffline(persistentSession)
+				b.drainPending(persistentSession, sessionMailbox)
 			}
 
 			keepAlive = connectKeepAlive
@@ -1704,7 +1702,7 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 			log.Printf("Client %s sent PUBACK for packet ID %d", clientID, pk.PacketID)
 			if b.persistentSessionMgr != nil {
 				b.persistentSessionMgr.RemoveInflight(clientID, pk.PacketID, 1)
-				b.drainOffline(persistentSession)
+				b.drainPending(persistentSession, sessionMailbox)
 			}
 
 		case packets.Pubrec:
@@ -1779,7 +1777,7 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 			log.Printf("Client %s sent PUBCOMP for packet ID %d", clientID, pk.PacketID)
 			if b.persistentSessionMgr != nil {
 				b.persistentSessionMgr.RemoveInflight(clientID, pk.PacketID, 2)
-				b.drainOffline(persistentSession)
+				b.drainPending(persistentSession, sessionMailbox)
 			}
 
 		case packets.Pingreq:
@@ -1906,7 +1904,14 @@ func (b *Broker) registerSession(ctx context.Context, clientID string, conn net.
 	sess := session.New(clientID, conn)
 	sess.SetProtocolVersion(protocolVersion)
 	// clientConn serializes deadlines for both PUBLISH and control packets.
-	mb := actor.NewMailbox(b.MailboxSize)
+	mb := actor.NewMailbox(max(1, b.MailboxSize))
+	if ps := b.persistentSessionMgr.GetSession(clientID); ps != nil {
+		sess.OnWritable = func() {
+			if ctx.Err() == nil {
+				b.drainPending(ps, mb)
+			}
+		}
+	}
 
 	spec := supervisor.Spec{
 		ID:      fmt.Sprintf("session-%s", clientID),
@@ -2021,7 +2026,9 @@ func (b *Broker) processPublish(clientID, resolvedTopic string, payload []byte, 
 	}
 
 	// Route the published message to subscribers with request-response properties
-	b.routePublishWithRequestResponse(resolvedTopic, payload, publishQoS, userProperties, responseTopic, correlationData, contentType)
+	if err := b.routePublishWithRequestResponse(resolvedTopic, payload, publishQoS, userProperties, responseTopic, correlationData, contentType); err != nil {
+		return err
+	}
 
 	// Route to connectors for external systems
 	go b.routeToConnectors(resolvedTopic, payload, publishQoS, userProperties, responseTopic, correlationData)
@@ -2049,7 +2056,7 @@ func publishAckProperties(props map[string][]byte) packets.Properties {
 	return packets.Properties{User: user}
 }
 
-func (b *Broker) routePublishWithRequestResponse(topicName string, payload []byte, publishQoS byte, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) {
+func (b *Broker) routePublishWithRequestResponse(topicName string, payload []byte, publishQoS byte, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) error {
 	pub := cluster.Publication{
 		Topic: topicName, Payload: payload, QoS: publishQoS, UserProperties: userProperties,
 		ResponseTopic: responseTopic, CorrelationData: correlationData, ContentType: contentType,
@@ -2058,74 +2065,34 @@ func (b *Broker) routePublishWithRequestResponse(topicName string, payload []byt
 	if b.cluster != nil {
 		groups = b.cluster.RoutePublication(pub)
 	}
-	b.deliverPublication(pub, groups)
+	return b.deliverPublication(pub, groups)
 }
 
 func (b *Broker) routePublish(topicName string, payload []byte, publishQoS byte) {
 	b.routePublishWithRequestResponse(topicName, payload, publishQoS, nil, "", nil, "")
 }
 
-// deliverToSubscriber routes a single message to one subscriber's mailbox.
-// Delivery is backpressure-safe: it never blocks the fan-out loop on a slow or
-// stalled subscriber.
-//
-//   - QoS 0 (best-effort): if the subscriber's mailbox is full the message is
-//     dropped and counted. A slow consumer must not stall the router or starve
-//     the other subscribers on the same topic.
-//   - QoS 1/2 (reliable): a per-subscriber PacketID is allocated and the
-//     message is recorded in the subscriber's inflight set before delivery. A
-//     full mailbox leaves the message in inflight for later retry; it is NOT
-//     dropped. If the inflight limit is exceeded the message is dropped and
-//     counted.
-func (b *Broker) deliverToSubscriber(sub *topic.Subscription, msg session.Publish) {
-	if msg.QoS == 0 {
-		if !sub.Mailbox.SendNoWait(msg) {
-			b.onDeliverDrop(sub.ClientID, msg.Topic, 0, "mailbox full")
-		}
-		return
-	}
-
-	// QoS 1/2: allocate a PacketID and record in inflight before delivering,
-	// so the message can be retransmitted until acknowledged. A connected
-	// client always has a persistent session, so this path is taken in
-	// production. If no session exists (e.g. unit tests using synthetic
-	// mailboxes, or a transient race), we fall back to best-effort delivery
-	// without reliability tracking rather than dropping the message.
-	if b.persistentSessionMgr != nil {
-		if pid, err := b.persistentSessionMgr.NextPacketID(sub.ClientID); err == nil {
-			msg.PacketID = pid
-			if storeErr := b.persistentSessionMgr.StoreOutboundInflight(sub.ClientID, &persistent.InflightMessage{
-				PacketID:        pid,
-				Topic:           msg.Topic,
-				Payload:         msg.Payload,
-				QoS:             msg.QoS,
-				Retain:          msg.Retain,
-				UserProperties:  msg.UserProperties,
-				ResponseTopic:   msg.ResponseTopic,
-				CorrelationData: msg.CorrelationData,
-				ContentType:     msg.ContentType,
-			}); storeErr == nil {
-				// Hand the message to the subscriber's mailbox without blocking.
-				// On a full mailbox the inflight entry remains for retry, so we do
-				// NOT drop here.
-				if !sub.Mailbox.SendNoWait(msg) {
-					log.Printf("[DEBUG] QoS%d mailbox full for %s (packet %d retained in inflight)", msg.QoS, sub.ClientID, pid)
-				}
-				return
-			} else {
-				log.Printf("[WARN] QoS%d delivery to %s dropped: %v", msg.QoS, sub.ClientID, storeErr)
-				b.onDeliverDrop(sub.ClientID, msg.Topic, msg.QoS, storeErr.Error())
-				return
+// deliverToSubscriber keeps QoS 0 best-effort. Reliable messages share a
+// bounded FIFO with offline replay, including the original MQTT 5 properties.
+func (b *Broker) deliverToSubscriber(sub *topic.Subscription, msg session.Publish) error {
+	if msg.QoS > 0 && b.persistentSessionMgr != nil {
+		if ps := b.persistentSessionMgr.GetSession(sub.ClientID); ps != nil {
+			err := b.schedule(ps, sub.Mailbox, &persistent.QueuedMessage{
+				Topic: msg.Topic, Payload: msg.Payload, QoS: msg.QoS, Retain: msg.Retain,
+				UserProperties: msg.UserProperties, ResponseTopic: msg.ResponseTopic,
+				CorrelationData: msg.CorrelationData, ContentType: msg.ContentType,
+			})
+			if err != nil {
+				b.onDeliverDrop(sub.ClientID, msg.Topic, msg.QoS, err.Error())
 			}
+			return err
 		}
-		log.Printf("[DEBUG] QoS%d delivery to %s: no session for reliable tracking, delivering best-effort", msg.QoS, sub.ClientID)
 	}
-
-	// Best-effort delivery: QoS 0, or QoS 1/2 without a session to track
-	// inflight. A full mailbox drops the message.
+	// Synthetic subscriptions without a persistent session use direct delivery.
 	if !sub.Mailbox.SendNoWait(msg) {
 		b.onDeliverDrop(sub.ClientID, msg.Topic, msg.QoS, "mailbox full")
 	}
+	return nil
 }
 
 // onDeliverDrop records a message dropped during local fan-out (best-effort QoS
@@ -2235,7 +2202,7 @@ func (b *Broker) RouteToLocalSubscribersWithFullProperties(topicName string, pay
 
 // deliverPublication selects each mailbox once, including ordinary subscribers
 // when the shared group was assigned to a different node.
-func (b *Broker) deliverPublication(pub cluster.Publication, groups map[string]bool) {
+func (b *Broker) deliverPublication(pub cluster.Publication, groups map[string]bool) error {
 	topicName, payload, publishQoS := pub.Topic, pub.Payload, pub.QoS
 	userProperties, responseTopic, correlationData, contentType := pub.UserProperties, pub.ResponseTopic, pub.CorrelationData, pub.ContentType
 	// Process message through rule engine first
@@ -2294,6 +2261,7 @@ func (b *Broker) deliverPublication(pub cluster.Publication, groups map[string]b
 		}
 	}
 
+	var deliveryErr error
 	for _, sub := range uniqueSubs {
 		log.Printf("[DEBUG] Delivering to mailbox %p for topic '%s' with QoS %d", sub.Mailbox, topicName, sub.QoS)
 
@@ -2306,8 +2274,9 @@ func (b *Broker) deliverPublication(pub cluster.Publication, groups map[string]b
 			CorrelationData: correlationData,
 			ContentType:     contentType,
 		}
-		b.deliverToSubscriber(sub, msg)
+		deliveryErr = errors.Join(deliveryErr, b.deliverToSubscriber(sub, msg))
 	}
+	return deliveryErr
 }
 
 // RouteToLocalSubscribers delivers a message to all clients on the current node
