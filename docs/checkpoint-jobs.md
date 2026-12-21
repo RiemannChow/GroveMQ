@@ -1,0 +1,34 @@
+# Cooperative jobs and checkpoints
+
+Enable the A2A registry and `GROVEMQ_JOBS=1`. Use a stable broker node ID
+and `GROVEMQ_DATA_DIR` for restart recovery. Send all calls for one queue to
+the same coordinator. This admin API is for trusted worker services. It is
+separate from synchronous gateway calls and uses its own concurrency budget.
+
+Use `/api/v5/a2a/jobs` as the base URL. Example JSON requests follow.
+
+| Method and relative path | Body |
+|---|---|
+| POST to base | `{"id":"job-1","demand":{"org":"acme","unit":"plant","skill":"diag","priority":5},"input":{"batch":"day1"}}` |
+| POST /claim | `{"worker":"acme/plant/a"}` |
+| POST /job-1/heartbeat | `{"worker":"acme/plant/a","epoch":1}` |
+| POST /job-1/checkpoint | `{"worker":"acme/plant/a","epoch":1,"revision":1,"data":{"offset":65}}` |
+| POST /job-1/release | `{"worker":"acme/plant/a","epoch":1}` |
+| POST /claim | `{"worker":"acme/plant/b"}` |
+| POST /job-1/complete | `{"worker":"acme/plant/b","epoch":2,"data":{"processed":100}}` |
+| GET /job-1 | No body |
+
+1. Register both workers online with skill `diag`. Workers poll for work.
+   HTTP 204 means wait before the next poll. The coordinator orders eligible
+   work by priority then creation time and checks capacity, GPU and cost.
+2. Use the returned epoch, input and checkpoint. Heartbeat every ten seconds.
+   A checkpoint renews the 30-second lease and requires the next revision.
+3. After release or expiry the next compatible poll reclaims the job. A stale
+   write returns 409. Stop working immediately on conflict. Checkpoint numbers
+   continue across leases. Retry identical result submissions safely.
+4. A worker implements save and resume itself. Make external effects idempotent
+   using the job ID and step. The coordinator cannot roll back remote effects.
+
+Jobs remain available for inspection. The index includes completed jobs in
+memory. This first version is for bounded workloads on a single coordinator,
+without distributed leader election. Each request is limited to 1 MiB.

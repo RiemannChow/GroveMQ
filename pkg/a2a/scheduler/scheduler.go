@@ -67,7 +67,8 @@ var ErrUnavailable = errors.New("no available agent for skill and resource const
 
 func New(dir Directory) *Scheduler { return &Scheduler{dir: dir, stats: make(map[string]Stats)} }
 
-func match(e registry.Entry, d Demand) (Offer, bool) {
+// Match checks registry liveness, scope, skill and advertised resources.
+func Match(e registry.Entry, d Demand) (Offer, bool) {
 	o := Offer{Capacity: 1}
 	if e.OrgID != d.Org || e.UnitID != d.Unit || e.Status != registry.StatusOnline || e.Card == nil {
 		return o, false
@@ -99,7 +100,7 @@ func (s *Scheduler) reserve(entries []registry.Entry, d Demand) (*Reservation, b
 	var low float64
 	eligible := false
 	for _, e := range entries {
-		o, ok := match(e, d)
+		o, ok := Match(e, d)
 		if !ok {
 			continue
 		}
