@@ -1,0 +1,244 @@
+// Package jobs coordinates cooperative workers. The configured broker is the
+// single writer for its job namespace. Workers own their checkpoint format.
+package jobs
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/turtacn/grovemq/pkg/a2a/registry"
+	"github.com/turtacn/grovemq/pkg/a2a/scheduler"
+	"github.com/turtacn/grovemq/pkg/storage"
+)
+
+type Spec struct {
+	ID     string           `json:"id"`
+	Demand scheduler.Demand `json:"demand"`
+	Input  json.RawMessage  `json:"input"`
+}
+
+type Job struct {
+	Spec
+	Created    time.Time       `json:"created"`
+	State      string          `json:"state"`
+	Worker     string          `json:"worker,omitempty"`
+	Epoch      uint64          `json:"epoch"`
+	Deadline   *time.Time      `json:"deadline,omitempty"`
+	Revision   uint64          `json:"revision"`
+	Checkpoint json.RawMessage `json:"checkpoint,omitempty"`
+	Result     json.RawMessage `json:"result,omitempty"`
+}
+
+type Update struct {
+	Worker   string          `json:"worker"`
+	Epoch    uint64          `json:"epoch"`
+	Revision uint64          `json:"revision"`
+	Data     json.RawMessage `json:"data,omitempty"`
+}
+type Directory interface {
+	Get(string) (*registry.Entry, bool)
+}
+type Coordinator struct {
+	mu     sync.Mutex
+	dir    Directory
+	store  storage.Store
+	prefix string
+	jobs   map[string]Job
+	now    func() time.Time
+	lease  time.Duration
+}
+
+var (
+	ErrInvalid  = errors.New("invalid job or update")
+	ErrConflict = errors.New("stale lease, revision or conflicting submission")
+	ErrNotFound = errors.New("job not found")
+	validID     = regexp.MustCompile("^[a-zA-Z0-9_-]{1,96}$")
+)
+
+func New(store storage.Store, node string, dir Directory, lease time.Duration) (*Coordinator, error) {
+	if lease <= 0 || dir == nil {
+		return nil, ErrInvalid
+	}
+	scanner, ok := store.(interface {
+		ForEach(func(string, []byte) error) error
+	})
+	if !ok {
+		return nil, errors.New("job storage must support recovery")
+	}
+	c := &Coordinator{store: store, prefix: fmt.Sprintf("job:%d:%s:", len(node), node), dir: dir, jobs: map[string]Job{}, now: time.Now, lease: lease}
+	err := scanner.ForEach(func(key string, raw []byte) error {
+		if !strings.HasPrefix(key, c.prefix) {
+			return nil
+		}
+		var j Job
+		if json.Unmarshal(raw, &j) != nil || key != c.prefix+j.ID || !validID.MatchString(j.ID) || !j.Demand.Valid() || (j.State == "running" && j.Deadline == nil) || (j.State != "queued" && j.State != "running" && j.State != "completed") {
+			return fmt.Errorf("invalid job record %q", key)
+		}
+		c.jobs[j.ID] = j
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+func (j Job) clone() Job {
+	j.Input = bytes.Clone(j.Input)
+	j.Result = bytes.Clone(j.Result)
+	j.Checkpoint = bytes.Clone(j.Checkpoint)
+	if j.Deadline != nil {
+		d := *j.Deadline
+		j.Deadline = &d
+	}
+	return j
+}
+
+// A failed write must never publish a new lease or a successful completion.
+func (c *Coordinator) save(j Job) (Job, error) {
+	raw, err := json.Marshal(j)
+	if err != nil {
+		return Job{}, err
+	}
+	if err = c.store.Set(c.prefix+j.ID, raw); err != nil {
+		return Job{}, err
+	}
+	c.jobs[j.ID] = j.clone()
+	return j.clone(), nil
+}
+
+func (c *Coordinator) Submit(spec Spec) (Job, error) {
+	if !validID.MatchString(spec.ID) || !spec.Demand.Valid() || !json.Valid(spec.Input) {
+		return Job{}, ErrInvalid
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if old, ok := c.jobs[spec.ID]; ok {
+		if old.Demand == spec.Demand && same(old.Input, spec.Input) {
+			return old.clone(), nil
+		}
+		return Job{}, ErrConflict
+	}
+	return c.save(Job{Spec: spec, Created: c.now().UTC(), State: "queued"})
+}
+
+func same(a, b []byte) bool {
+	var x, y bytes.Buffer
+	return json.Compact(&x, a) == nil && json.Compact(&y, b) == nil && bytes.Equal(x.Bytes(), y.Bytes())
+}
+
+func (j Job) active(now time.Time) bool {
+	return j.State == "running" && j.Deadline != nil && now.Before(*j.Deadline)
+}
+
+func (c *Coordinator) Get(id string) (Job, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	j, ok := c.jobs[id]
+	if !ok {
+		return Job{}, ErrNotFound
+	}
+	if j.State == "running" && !j.active(c.now()) {
+		j.State = "expired"
+	}
+	return j.clone(), nil
+}
+
+// Claim atomically reassigns expired jobs on the next compatible worker poll.
+// Reuse the checkpoint, but always fence the previous owner with a new epoch.
+func (c *Coordinator) Claim(worker string) (Job, bool, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	agent, ok := c.dir.Get(worker)
+	if !ok || agent == nil || agent.Status != registry.StatusOnline {
+		return Job{}, false, ErrInvalid
+	}
+	now := c.now().UTC()
+	active, gpu := 0, 0
+	for _, j := range c.jobs {
+		if j.Worker == worker && j.active(now) {
+			active++
+			gpu += j.Demand.GPU
+		}
+	}
+	var best Job
+	for _, j := range c.jobs {
+		if j.State == "completed" || j.active(now) {
+			continue
+		}
+		offer, eligible := scheduler.Match(*agent, j.Demand)
+		if !eligible || active >= offer.Capacity || offer.GPU-gpu < j.Demand.GPU {
+			continue
+		}
+		if best.ID == "" || j.Demand.Priority > best.Demand.Priority || (j.Demand.Priority == best.Demand.Priority && (j.Created.Before(best.Created) || j.Created.Equal(best.Created) && j.ID < best.ID)) {
+			best = j
+		}
+	}
+	if best.ID == "" {
+		return Job{}, false, nil
+	}
+	deadline := now.Add(c.lease)
+	best.Worker = worker
+	best.State = "running"
+	best.Epoch++
+	best.Deadline = &deadline
+	saved, err := c.save(best)
+	return saved, err == nil, err
+}
+
+func (c *Coordinator) Update(id, action string, u Update) (Job, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	j, ok := c.jobs[id]
+	if !ok {
+		return Job{}, ErrNotFound
+	}
+	if u.Worker == "" || u.Worker != j.Worker || u.Epoch != j.Epoch {
+		return Job{}, ErrConflict
+	}
+	if action == "complete" && j.State == "completed" && same(j.Result, u.Data) {
+		return j.clone(), nil
+	}
+	now := c.now().UTC()
+	if !j.active(now) {
+		return Job{}, ErrConflict
+	}
+	deadline := now.Add(c.lease)
+	switch action {
+	case "heartbeat":
+		j.Deadline = &deadline
+	case "checkpoint":
+		if !json.Valid(u.Data) {
+			return Job{}, ErrInvalid
+		}
+		if u.Revision == j.Revision && same(u.Data, j.Checkpoint) {
+			return j.clone(), nil
+		}
+		if u.Revision != j.Revision+1 {
+			return Job{}, ErrConflict
+		}
+		j.Revision = u.Revision
+		j.Checkpoint = u.Data
+		j.Deadline = &deadline
+	case "complete":
+		if !json.Valid(u.Data) {
+			return Job{}, ErrInvalid
+		}
+		j.State = "completed"
+		j.Result = u.Data
+		j.Deadline = nil
+	case "release":
+		j.State = "queued"
+		j.Worker = ""
+		j.Deadline = nil
+	default:
+		return Job{}, ErrInvalid
+	}
+	return c.save(j)
+}

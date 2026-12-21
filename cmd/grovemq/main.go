@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"github.com/turtacn/grovemq/pkg/a2a/gateway"
+	"github.com/turtacn/grovemq/pkg/a2a/jobs"
 	"github.com/turtacn/grovemq/pkg/a2a/registry"
 	"github.com/turtacn/grovemq/pkg/a2a/scheduler"
 	"github.com/turtacn/grovemq/pkg/a2a/schema"
@@ -362,6 +363,17 @@ func main() {
 		dispatch = scheduler.New(a2aRegistry)
 		adminAPI.Mount(dispatch.RegisterRoutes)
 		warmUpA2ARegistry(context.Background(), b, a2aRegistry)
+	}
+
+	if os.Getenv("GROVEMQ_JOBS") == "1" {
+		if a2aRegistry == nil {
+			log.Fatal("GROVEMQ_JOBS requires the A2A registry")
+		}
+		coordinator, err := jobs.New(b.GetStateStore(), nodeID, a2aRegistry, 30*time.Second)
+		if err != nil {
+			log.Fatalf("Cannot restore checkpoint jobs: %v", err)
+		}
+		adminAPI.Mount(coordinator.RegisterRoutes)
 	}
 
 	// Dashboard Server
