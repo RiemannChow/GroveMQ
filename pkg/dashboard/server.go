@@ -150,6 +150,10 @@ func (s *Server) loadTemplates() error {
 
 // setupRoutes configures HTTP routes
 func (s *Server) setupRoutes() {
+	if s.adminAPI != nil {
+		s.adminMux = http.NewServeMux()
+		s.adminAPI.RegisterRoutes(s.adminMux)
+	}
 	// Static files
 	s.setupStaticRoutes()
 
@@ -590,16 +594,6 @@ func (s *Server) handleAPIHealth(w http.ResponseWriter, r *http.Request) {
 func (s *Server) proxyAdminAPI(w http.ResponseWriter, r *http.Request) {
 	// Forward the request to the admin API
 	if s.adminAPI != nil {
-		// Create a new request with the same method, URL, and body
-		// but handle it through the admin API server
-
-		// Create a new mux for the admin API if not already created
-		if s.adminMux == nil {
-			s.adminMux = http.NewServeMux()
-			s.adminAPI.RegisterRoutes(s.adminMux)
-		}
-
-		// Serve the request using the admin API mux
 		s.adminMux.ServeHTTP(w, r)
 		return
 	}

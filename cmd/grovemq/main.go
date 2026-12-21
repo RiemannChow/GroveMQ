@@ -345,6 +345,7 @@ func main() {
 	// Wire the config hot-reload closure (also triggered by SIGHUP) into the
 	// admin reload endpoint.
 	adminAPI.SetReloadHandler(reload)
+	adminAPI.Mount(b.RegisterTraceRoutes)
 
 	// --- Configure the optional A2A over MQTT Registry ---
 	// The Registry observes retained Agent Cards on $a2a/v1/discovery/#,

@@ -33,6 +33,7 @@ import (
 // Publish is an internal message sent to a Session actor, instructing it to
 // deliver an MQTT PUBLISH packet to the client it manages.
 type Publish struct {
+	TraceID string // Broker metadata, never encoded in MQTT.
 	// Dup marks a retransmission of an unacknowledged QoS 1 or 2 PUBLISH.
 	Dup bool
 	// Topic is the MQTT topic for the message.

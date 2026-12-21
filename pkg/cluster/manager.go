@@ -72,7 +72,8 @@ type pendingRoute struct {
 // the distributed routing table, and provides methods for broadcasting and
 // forwarding messages to other nodes in the cluster.
 type Manager struct {
-	outbox *outbox
+	OnForward func(id, stage, node, detail string)
+	outbox    *outbox
 	// AcceptPublication lets the destination reject a full local queue.
 	AcceptPublication func(Publication, map[string]bool) error
 	NodeID            string
@@ -345,6 +346,8 @@ func (m *Manager) CoreNodeIDs() []string {
 // Publication carries MQTT properties through direct forwards and relays.
 // Its slices and map are immutable for the lifetime of the forward.
 type Publication struct {
+	TraceID  string
+	FromNode string
 	// Progress is receiver-local and never goes on the wire.
 	Progress        *ForwardProgress
 	Topic           string

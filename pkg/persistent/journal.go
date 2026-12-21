@@ -105,7 +105,7 @@ func (ps *PersistentSession) popHead() {
 
 func (q *QueuedMessage) outbound() InflightMessage {
 	return InflightMessage{
-		Topic: q.Topic, Payload: q.Payload, QoS: q.QoS, Retain: q.Retain,
+		TraceID: q.TraceID, Topic: q.Topic, Payload: q.Payload, QoS: q.QoS, Retain: q.Retain,
 		UserProperties: q.UserProperties, ResponseTopic: q.ResponseTopic,
 		CorrelationData: q.CorrelationData, ContentType: q.ContentType,
 	}

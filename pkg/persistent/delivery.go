@@ -5,6 +5,12 @@ import (
 	"time"
 )
 
+func (sm *SessionManager) trace(id, stage, client, detail string) {
+	if id != "" && sm.config.Trace != nil {
+		sm.config.Trace(id, stage, client, detail)
+	}
+}
+
 var ErrBacklogFull = errors.New("outbound message queue full")
 
 func (sm *SessionManager) windowLocked(ps *PersistentSession) int {
@@ -69,6 +75,7 @@ func (sm *SessionManager) Schedule(ps *PersistentSession, incoming *QueuedMessag
 			}
 			if m.QoS > 0 {
 				ps.trackLocked(&m)
+				sm.trace(m.TraceID, "awaiting_ack", ps.ClientID, "")
 			}
 		} else if err := sm.appendChange(ps, sessionChange{Op: "pop"}); err != nil {
 			return err
