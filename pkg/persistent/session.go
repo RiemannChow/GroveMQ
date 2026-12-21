@@ -65,6 +65,10 @@ type PersistentSession struct {
 	// Synchronization
 	mu       sync.RWMutex `json:"-"`
 	replayMu sync.Mutex
+	// These belong to the current network connection, never to a checkpoint.
+	redeliveryMu   sync.Mutex
+	receiveMaximum uint16
+	pendingReplay  map[uint16]bool
 
 	// dirty indicates the session has unsaved changes (offline queue, inflight,
 	// etc.) that the periodic flush routine should persist. It is not serialized.
@@ -307,6 +311,12 @@ func (sm *SessionManager) CreateOrResumeSession(clientID string, cleanSession bo
 // OpenSession returns Session Present from the operation selecting the session.
 // Clean Start discards old state. Expiry controls the next disconnect.
 func (sm *SessionManager) OpenSession(clientID string, cleanStart bool, expiry time.Duration) (*PersistentSession, bool, error) {
+	return sm.OpenSessionWithLimit(clientID, cleanStart, expiry, 0)
+}
+
+// OpenSessionWithLimit applies the peer's Receive Maximum to this connection
+// only. Zero means that no lower limit was negotiated.
+func (sm *SessionManager) OpenSessionWithLimit(clientID string, cleanStart bool, expiry time.Duration, receiveMaximum uint16) (*PersistentSession, bool, error) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 	if sm.recoveryErr != nil {
@@ -344,11 +354,14 @@ func (sm *SessionManager) OpenSession(clientID string, cleanStart bool, expiry t
 				}
 			}
 			ps.Connected = true
+			ps.receiveMaximum = receiveMaximum
+			ps.pendingReplay = make(map[uint16]bool, len(ps.InflightQoS1)+len(ps.InflightQoS2))
 			ps.LastActivity = now
 			// Leave time for the new mailbox to attach and replay outstanding
 			// packets before the periodic retry worker considers them.
 			for _, entries := range []map[uint16]*InflightMessage{ps.InflightQoS1, ps.InflightQoS2} {
 				for _, m := range entries {
+					ps.pendingReplay[m.PacketID] = true
 					m.Timestamp = now
 					m.RetryCount = 0
 				}
@@ -368,7 +381,7 @@ func (sm *SessionManager) OpenSession(clientID string, cleanStart bool, expiry t
 		}
 	}
 	ps = &PersistentSession{
-		ClientID: clientID, CleanSession: expiry == 0, Connected: true,
+		ClientID: clientID, CleanSession: expiry == 0, Connected: true, receiveMaximum: receiveMaximum,
 		CreatedAt: now, LastActivity: now, ExpiryInterval: expiry,
 		Subscriptions: make(map[string]byte),
 		InflightQoS1:  make(map[uint16]*InflightMessage),
@@ -645,8 +658,8 @@ func (sm *SessionManager) StoreOutboundInflight(clientID string, msg *InflightMe
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
-	if len(session.InflightQoS1)+len(session.InflightQoS2) >= int(sm.config.MaxInflightMessages) {
-		return fmt.Errorf("max inflight messages (%d) exceeded for client %s", sm.config.MaxInflightMessages, clientID)
+	if limit := sm.windowLocked(session); len(session.pendingReplay) > 0 || len(session.InflightQoS1)+len(session.InflightQoS2) >= limit {
+		return fmt.Errorf("max inflight messages (%d) exceeded for client %s", limit, clientID)
 	}
 
 	if err := sm.appendChange(session, sessionChange{Op: "track", Inflight: msg}); err != nil {
@@ -695,6 +708,7 @@ func (sm *SessionManager) RemoveInflight(clientID string, packetID uint16, qos b
 	if err := sm.appendChange(session, sessionChange{Op: "ack", ID: packetID, QoS: qos}); err != nil {
 		return err
 	}
+	delete(session.pendingReplay, packetID)
 	if qos == 2 {
 		delete(session.InflightQoS2, packetID)
 	} else {
@@ -1010,6 +1024,9 @@ func (sm *SessionManager) ResumeInflight(ps *PersistentSession) {
 }
 
 func (sm *SessionManager) retrySession(ps *PersistentSession, resume bool) int {
+	// ACKs, writable notifications and the periodic worker may overlap.
+	ps.redeliveryMu.Lock()
+	defer ps.redeliveryMu.Unlock()
 	sm.retryMu.RLock()
 	cb := sm.retryCallback
 	sm.retryMu.RUnlock()
@@ -1023,10 +1040,16 @@ func (sm *SessionManager) retrySession(ps *PersistentSession, resume bool) int {
 	}
 	// Take value snapshots so the PUBREC handler can advance the handshake
 	// without racing a callback. Payloads and properties are immutable.
+	// A resumed session can have more old packets than this connection
+	// permits. Count only the packets already replayed against its window.
+	available := sm.windowLocked(ps) - (total - len(ps.pendingReplay))
 	var due []InflightMessage
 	last := ps.PacketIDCounter
 	for _, entries := range []map[uint16]*InflightMessage{ps.InflightQoS1, ps.InflightQoS2} {
 		for _, m := range entries {
+			if ps.pendingReplay[m.PacketID] != resume {
+				continue
+			}
 			if resume || (m.RetryCount < sm.config.MaxRetryAttempts && now.Sub(m.Timestamp) >= sm.config.RetryInterval) {
 				due = append(due, *m)
 			}
@@ -1037,6 +1060,9 @@ func (sm *SessionManager) retrySession(ps *PersistentSession, resume bool) int {
 	// Packet identifiers are allocated sequentially, including wraparound.
 	sort.Slice(due, func(i, j int) bool { return last-due[i].PacketID > last-due[j].PacketID })
 	for _, msg := range due {
+		if resume && available <= 0 && !msg.PubrelSent {
+			continue
+		}
 		ps.mu.RLock()
 		current := ps.InflightQoS1[msg.PacketID]
 		if msg.QoS == 2 {
@@ -1049,9 +1075,16 @@ func (sm *SessionManager) retrySession(ps *PersistentSession, resume bool) int {
 		}
 		if err := cb(ps.ClientID, msg); err != nil {
 			log.Printf("Redelivery deferred for %s packet %d: %v", ps.ClientID, msg.PacketID, err)
+			if resume {
+				break // Retry this packet first when the mailbox becomes writable.
+			}
 			continue
 		}
 		ps.mu.Lock()
+		if resume {
+			available--
+			delete(ps.pendingReplay, msg.PacketID)
+		}
 		// A concurrent PUBREC may already have advanced this transaction.
 		if current.Timestamp == msg.Timestamp && current.PubrelSent == msg.PubrelSent {
 			if !resume {

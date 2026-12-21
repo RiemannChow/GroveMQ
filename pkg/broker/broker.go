@@ -1064,7 +1064,7 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 					} else if !connectCleanSession {
 						expiry = persistent.DefaultConfig().DefaultSessionExpiry
 					}
-					persistentSession, present, err = b.persistentSessionMgr.OpenSession(connectClientID, connectCleanSession, expiry)
+					persistentSession, present, err = b.persistentSessionMgr.OpenSessionWithLimit(connectClientID, connectCleanSession, expiry, pk.Properties.ReceiveMaximum)
 					if err != nil {
 						log.Printf("Opening session for %s: %v", connectClientID, err)
 						connackCode = connackReturnCode(pk.ProtocolVersion, 0x80)
@@ -1160,7 +1160,6 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 			log.Printf("[DEBUG] Topic alias manager created for client %s", connectClientID)
 
 			if present {
-				b.persistentSessionMgr.ResumeInflight(persistentSession)
 				for filter, qos := range persistentSession.SubscriptionsSnapshot() {
 					b.subscribe(filter, clientID, sessionMailbox, qos)
 				}
@@ -1734,6 +1733,15 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 			// This is a simplified check - in production, we should track pending QoS 2 publishes
 			log.Printf("[WARN] Client %s sent PUBREC for packet ID %d - checking for QoS protocol compliance", clientID, pk.PacketID)
 
+			// A negative MQTT 5 PUBREC ends the transaction without PUBREL.
+			if pk.ProtocolVersion == 5 && pk.ReasonCode >= 0x80 {
+				if err := b.persistentSessionMgr.RemoveInflight(clientID, pk.PacketID, 2); err != nil {
+					log.Printf("Persist rejected publication: %v", err)
+					return
+				}
+				b.drainPending(persistentSession, sessionMailbox)
+				continue
+			}
 			// QoS 2 publish receive from client - send PUBREL response. The
 			// client has received our QoS 2 outbound PUBLISH; mark the inflight
 			// message so retries resend PUBREL rather than the full PUBLISH.

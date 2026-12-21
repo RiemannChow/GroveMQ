@@ -105,6 +105,9 @@ func (b *Broker) schedule(ps *persistent.PersistentSession, mb *actor.Mailbox, i
 }
 
 func (b *Broker) drainPending(ps *persistent.PersistentSession, mb *actor.Mailbox) {
+	if ps.HasPendingReplay() {
+		b.persistentSessionMgr.ResumeInflight(ps)
+	}
 	if ps.HasQueuedMessages() {
 		if err := b.schedule(ps, mb, nil); err != nil {
 			log.Printf("Pending delivery for %s: %v", ps.ClientID, err)

@@ -210,6 +210,9 @@ func (s *Session) Start(ctx context.Context, mb *actor.Mailbox) error {
 			if err := s.writePacket(buf.Bytes()); err != nil {
 				return err
 			}
+			if s.OnWritable != nil {
+				s.OnWritable()
+			}
 		case Publish:
 			// When a Publish message is received, create an MQTT PUBLISH packet
 			// and write it to the client's connection.

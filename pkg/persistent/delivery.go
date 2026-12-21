@@ -7,6 +7,21 @@ import (
 
 var ErrBacklogFull = errors.New("outbound message queue full")
 
+func (sm *SessionManager) windowLocked(ps *PersistentSession) int {
+	limit := sm.config.MaxInflightMessages
+	if ps.receiveMaximum != 0 {
+		limit = min(limit, ps.receiveMaximum)
+	}
+	return int(limit)
+}
+
+// HasPendingReplay reports whether old packets still await retransmission.
+func (ps *PersistentSession) HasPendingReplay() bool {
+	ps.mu.RLock()
+	defer ps.mu.RUnlock()
+	return len(ps.pendingReplay) != 0
+}
+
 // Schedule appends a reliable publication behind any pending messages and
 // fills the available window. A nil publication only pumps the existing queue.
 // The callback must be a non-blocking mailbox send and must not re-enter ps.
@@ -28,7 +43,7 @@ func (sm *SessionManager) Schedule(ps *PersistentSession, incoming *QueuedMessag
 		if head.ExpiryTime == nil || time.Now().Before(*head.ExpiryTime) {
 			m := head.outbound()
 			if m.QoS > 0 {
-				if len(ps.InflightQoS1)+len(ps.InflightQoS2) >= int(sm.config.MaxInflightMessages) {
+				if len(ps.pendingReplay) != 0 || len(ps.InflightQoS1)+len(ps.InflightQoS2) >= sm.windowLocked(ps) {
 					return nil
 				}
 				id, err := ps.nextIDLocked()
