@@ -35,6 +35,8 @@ import (
 // PersistentSession represents a durable MQTT client session that survives
 // disconnections when CleanSession=false
 type PersistentSession struct {
+	// OwnerNode distinguishes local sessions from replicated checkpoints.
+	OwnerNode string `json:"owner_node,omitempty"`
 	// Basic session information
 	ClientID       string        `json:"client_id"`
 	CleanSession   bool          `json:"clean_session"`
@@ -121,6 +123,8 @@ type WillMessage struct {
 
 // Config defines configuration for persistent session management
 type Config struct {
+	// Local node for routing recovered subscriptions. Empty for standalone brokers.
+	NodeID string `json:"-"`
 	// Maximum number of messages to queue for offline clients
 	MaxOfflineMessages uint64 `json:"max_offline_messages"`
 
@@ -168,6 +172,9 @@ type SessionManager struct {
 
 	// Will message management
 	willManager *WillMessageManager
+
+	// Run route cleanup only after releasing the manager and session locks.
+	onExpired func(map[string]struct{})
 
 	// Cleanup and retry management
 	cleanupTicker *time.Ticker
@@ -267,6 +274,10 @@ func (sm *SessionManager) restoreOfflineSessions() error {
 		if err := json.Unmarshal(raw, &ps); err != nil || key != "session:"+ps.ClientID {
 			return fmt.Errorf("invalid stored session %q", key)
 		}
+		if sm.config.NodeID != "" && ps.OwnerNode != "" && ps.OwnerNode != sm.config.NodeID {
+			// A replica can still be claimed by an explicit client reconnect.
+			return nil
+		}
 		if !ps.CleanSession && !ps.expired(now) {
 			sessions = append(sessions, &ps)
 		}
@@ -345,15 +356,19 @@ func (sm *SessionManager) OpenSessionWithLimit(clientID string, cleanStart bool,
 						return nil, false, err
 					}
 				} else {
+					oldOwner := ps.OwnerNode
+					ps.OwnerNode = sm.config.NodeID
 					oldTime, oldExpiry, oldConnected := ps.LastActivity, ps.ExpiryInterval, ps.Connected
 					ps.LastActivity, ps.ExpiryInterval, ps.Connected = now, expiry, true
 					if err := sm.saveSessionLocked(ps); err != nil {
+						ps.OwnerNode = oldOwner
 						ps.LastActivity, ps.ExpiryInterval, ps.Connected = oldTime, oldExpiry, oldConnected
 						return nil, false, err
 					}
 				}
 			}
 			ps.Connected = true
+			ps.OwnerNode = sm.config.NodeID
 			ps.receiveMaximum = receiveMaximum
 			ps.pendingReplay = make(map[uint16]bool, len(ps.InflightQoS1)+len(ps.InflightQoS2))
 			ps.LastActivity = now
@@ -381,7 +396,8 @@ func (sm *SessionManager) OpenSessionWithLimit(clientID string, cleanStart bool,
 		}
 	}
 	ps = &PersistentSession{
-		ClientID: clientID, CleanSession: expiry == 0, Connected: true, receiveMaximum: receiveMaximum,
+		OwnerNode: sm.config.NodeID,
+		ClientID:  clientID, CleanSession: expiry == 0, Connected: true, receiveMaximum: receiveMaximum,
 		CreatedAt: now, LastActivity: now, ExpiryInterval: expiry,
 		Subscriptions: make(map[string]byte),
 		InflightQoS1:  make(map[uint16]*InflightMessage),
@@ -481,6 +497,29 @@ func (sm *SessionManager) GetSession(clientID string) *PersistentSession {
 		return v.(*PersistentSession)
 	}
 	return nil
+}
+
+// HasDurableFilter includes a disconnecting session whose mailbox has
+// already been removed but whose persistent state is still being saved.
+func (sm *SessionManager) HasDurableFilter(filter string) bool {
+	now := time.Now()
+	found := false
+	sm.activeSessions.Range(func(_, v any) bool {
+		ps := v.(*PersistentSession)
+		ps.mu.RLock()
+		_, subscribed := ps.Subscriptions[filter]
+		found = subscribed && !ps.CleanSession && !ps.expired(now) && sm.GetSession(ps.ClientID) == ps
+		ps.mu.RUnlock()
+		return !found
+	})
+	return found
+}
+
+// SetExpiryCallback reports filters that may have lost their last session.
+func (sm *SessionManager) SetExpiryCallback(fn func(map[string]struct{})) {
+	sm.mu.Lock()
+	sm.onExpired = fn
+	sm.mu.Unlock()
 }
 
 // ForEachSession invokes a read-only callback under each session read lock.
@@ -990,6 +1029,7 @@ func (sm *SessionManager) cleanupExpiredSessions() {
 	}
 
 	// Remove expired sessions while holding the write lock to ensure map consistency.
+	filters := make(map[string]struct{})
 	sm.mu.Lock()
 	for _, clientID := range expiredClients {
 		value, exists := sm.activeSessions.Load(clientID)
@@ -1000,13 +1040,20 @@ func (sm *SessionManager) cleanupExpiredSessions() {
 
 		session.mu.Lock()
 		if !session.Connected && now.Sub(session.LastActivity) > session.ExpiryInterval {
+			for filter := range session.Subscriptions {
+				filters[filter] = struct{}{}
+			}
 			sm.activeSessions.Delete(clientID)
 			sm.deleteSession(clientID)
 			log.Printf("[INFO] Cleaned up expired session for client %s", clientID)
 		}
 		session.mu.Unlock()
 	}
+	onExpired := sm.onExpired
 	sm.mu.Unlock()
+	if onExpired != nil && len(filters) > 0 {
+		onExpired(filters)
+	}
 }
 
 func (sm *SessionManager) retryInflightMessages() {

@@ -285,6 +285,9 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 
 	// Create persistent session manager
 	persistentConfig := persistent.DefaultConfig()
+	if clusterMgr != nil {
+		persistentConfig.NodeID = nodeID
+	}
 	sessionMgr := persistent.NewSessionManager(sessionStore, persistentConfig)
 	if err := sessionMgr.RecoveryError(); err != nil {
 		log.Fatalf("Cannot recover sessions: %v", err)
@@ -374,11 +377,12 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 				log.Fatalf("Cannot recover cluster outbox: %v", err)
 			}
 		}
-		clusterMgr.AcceptPublication = b.deliverPublication
+		clusterMgr.AcceptPublication = b.acceptForward
 		clusterMgr.LocalPublicationFunc = func(pub cluster.Publication, groups map[string]bool) { b.deliverPublication(pub, groups) }
 		clusterMgr.LocalPublishFunc = b.RouteToLocalSubscribersWithQoS
 		clusterMgr.LocalSharedPublishFunc = b.RouteToLocalSharedSubscribers
 		clusterMgr.LocalLoadFunc = b.localLoad
+		b.restoreOfflineRoutes()
 	}
 	return b
 }
@@ -1064,11 +1068,19 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 					} else if !connectCleanSession {
 						expiry = persistent.DefaultConfig().DefaultSessionExpiry
 					}
+					previous := b.persistentSessionMgr.GetSession(connectClientID)
 					persistentSession, present, err = b.persistentSessionMgr.OpenSessionWithLimit(connectClientID, connectCleanSession, expiry, pk.Properties.ReceiveMaximum)
 					if err != nil {
 						log.Printf("Opening session for %s: %v", connectClientID, err)
 						connackCode = connackReturnCode(pk.ProtocolVersion, 0x80)
 					} else {
+						if b.cluster != nil && !present && previous != nil {
+							filters := make(map[string]struct{})
+							for filter := range previous.SubscriptionsSnapshot() {
+								filters[filter] = struct{}{}
+							}
+							b.recheckRoutes(filters)
+						}
 						clientID = connectClientID
 						defer func() {
 							b.finishConnection(connCtx, clientID, sessionMailbox, receivedDisconnectPacket)
@@ -1867,16 +1879,16 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 					continue
 				}
 
-				// Remove subscription from topic store
-				b.unsubscribe(topicFilter, sessionMailbox)
-				log.Printf("[DEBUG] Removed subscription from topic store: Client=%s, Topic=%s", clientID, topicFilter)
-
 				// Remove subscription from persistent session
 				if err := b.persistentSessionMgr.RemoveSubscription(clientID, topicFilter); err != nil {
 					log.Printf("[ERROR] Failed to remove persistent subscription for %s: %v", clientID, err)
 					reasonCodes = append(reasonCodes, 0x80) // Unspecified error
 					continue
 				}
+
+				// Remove subscription from topic store
+				b.unsubscribe(topicFilter, sessionMailbox)
+				log.Printf("[DEBUG] Removed subscription from topic store: Client=%s, Topic=%s", clientID, topicFilter)
 
 				log.Printf("[INFO] Client %s successfully unsubscribed from '%s'", clientID, topicFilter)
 
@@ -2233,25 +2245,48 @@ func (b *Broker) RouteToLocalSubscribersWithFullProperties(topicName string, pay
 	}, nil)
 }
 
+// acceptForward is the destination of a cluster transfer. Do not route it
+// back through the source outbox. An ACK covers both live and offline queues.
+func (b *Broker) acceptForward(pub cluster.Publication, groups map[string]bool) error {
+	onlineErr := b.deliverPublication(pub, groups)
+	var accepted map[string]bool
+	if pub.Progress != nil {
+		accepted = pub.Progress.Accepted
+	}
+	offlineErr := b.offlineMessageMgr.QueueUnaccepted(persistent.QueuedMessage{
+		Topic: pub.Topic, Payload: pub.Payload, QoS: pub.QoS, UserProperties: pub.UserProperties,
+		ResponseTopic: pub.ResponseTopic, CorrelationData: pub.CorrelationData, ContentType: pub.ContentType,
+	}, &persistent.BasicTopicMatcher{}, accepted)
+	return errors.Join(onlineErr, offlineErr)
+}
+
 // deliverPublication selects each mailbox once, including ordinary subscribers
 // when the shared group was assigned to a different node.
 func (b *Broker) deliverPublication(pub cluster.Publication, groups map[string]bool) error {
 	topicName, payload, publishQoS := pub.Topic, pub.Payload, pub.QoS
 	userProperties, responseTopic, correlationData, contentType := pub.UserProperties, pub.ResponseTopic, pub.CorrelationData, pub.ContentType
-	// Process message through rule engine first
-	headers := make(map[string]string)
-	for k, v := range userProperties {
-		if len(v) > 0 {
-			headers[k] = string(v)
+	progress := pub.Progress
+	if progress == nil || !progress.Processed {
+		// Process message through rule engine first
+		headers := make(map[string]string)
+		for k, v := range userProperties {
+			if len(v) > 0 {
+				headers[k] = string(v)
+			}
+		}
+		b.processMessageThroughRuleEngine(topicName, payload, publishQoS, "", headers)
+
+		// Process message through data integration engine
+		b.processMessageThroughIntegration(topicName, payload, publishQoS, "", headers)
+
+		if progress != nil {
+			progress.Processed = true
 		}
 	}
-	b.processMessageThroughRuleEngine(topicName, payload, publishQoS, "", headers)
-
-	// Process message through data integration engine
-	b.processMessageThroughIntegration(topicName, payload, publishQoS, "", headers)
-
 	var subscribers []*topic.Subscription
-	if groups == nil {
+	if progress != nil {
+		subscribers = b.topics.GetSubscribersForForward(topicName, groups, progress.Shared, progress.Accepted)
+	} else if groups == nil {
 		subscribers = b.topics.GetSubscribers(topicName)
 	} else {
 		subscribers = b.topics.GetSubscribersForGroups(topicName, groups)
@@ -2296,6 +2331,9 @@ func (b *Broker) deliverPublication(pub cluster.Publication, groups map[string]b
 
 	var deliveryErr error
 	for _, sub := range uniqueSubs {
+		if progress != nil && progress.Accepted[sub.ClientID] {
+			continue
+		}
 		log.Printf("[DEBUG] Delivering to mailbox %p for topic '%s' with QoS %d", sub.Mailbox, topicName, sub.QoS)
 
 		msg := session.Publish{
@@ -2307,7 +2345,11 @@ func (b *Broker) deliverPublication(pub cluster.Publication, groups map[string]b
 			CorrelationData: correlationData,
 			ContentType:     contentType,
 		}
-		deliveryErr = errors.Join(deliveryErr, b.deliverToSubscriber(sub, msg))
+		if err := b.deliverToSubscriber(sub, msg); err != nil {
+			deliveryErr = errors.Join(deliveryErr, err)
+		} else if progress != nil {
+			progress.Accepted[sub.ClientID] = true
+		}
 	}
 	return deliveryErr
 }

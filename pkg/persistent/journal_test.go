@@ -152,3 +152,46 @@ func TestWALMailboxBackpressureAndCleanReset(t *testing.T) {
 	require.Empty(t, snapshot.MessageQueue)
 	require.Empty(t, snapshot.InflightQoS2)
 }
+
+func TestRecoveredSubscriptionsOwnedByOneNode(t *testing.T) {
+	db, err := bolt.NewBoltStore(t.TempDir())
+	require.NoError(t, err)
+	defer db.Close()
+	cfg := DefaultConfig()
+	cfg.NodeID = "owner"
+	sm := NewSessionManager(db, cfg)
+	_, err = sm.CreateOrResumeSession("s", false, time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, sm.AddSubscription("s", "x", 1))
+	require.NoError(t, sm.DisconnectSession("s", true))
+	require.NoError(t, sm.Close())
+	other := DefaultConfig()
+	other.NodeID = "peer"
+	sm = NewSessionManager(db, other)
+	defer sm.Close()
+	require.False(t, sm.HasDurableFilter("x"))
+	_, present, err := sm.OpenSession("s", false, time.Hour)
+	require.NoError(t, err)
+	require.True(t, present)
+	require.True(t, sm.HasDurableFilter("x"))
+}
+
+func TestExpiryRechecksRoutesAfterUnlock(t *testing.T) {
+	sm := NewSessionManager(storage.NewMemStore(), nil)
+	defer sm.Close()
+	ps, err := sm.CreateOrResumeSession("s", false, time.Hour)
+	require.NoError(t, err)
+	require.NoError(t, sm.AddSubscription("s", "x", 1))
+	require.NoError(t, sm.DisconnectSession("s", true))
+	require.True(t, sm.HasDurableFilter("x"))
+	var got map[string]struct{}
+	sm.SetExpiryCallback(func(filters map[string]struct{}) {
+		got = filters
+		require.False(t, sm.HasDurableFilter("x"))
+	})
+	ps.mu.Lock()
+	ps.LastActivity = time.Now().Add(-2 * time.Hour)
+	ps.mu.Unlock()
+	sm.cleanupExpiredSessions()
+	require.Contains(t, got, "x")
+}

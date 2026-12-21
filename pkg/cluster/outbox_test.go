@@ -140,3 +140,39 @@ func TestFullOutboxRejectsReliablePublish(t *testing.T) {
 	_, err := m.RouteChecked(Publication{Topic: "jobs", QoS: 1})
 	require.Error(t, err)
 }
+
+func TestPartialReceiptSurvivesReceiverRestart(t *testing.T) {
+	dir := t.TempDir()
+	req := &pb.PublishForward{MessageId: "partial", Topic: "work", Qos: 1}
+	for attempt := range 3 {
+		m := NewManager("dst", "", nil)
+		require.NoError(t, m.OpenForwardStore(dir))
+		m.AcceptPublication = func(pub Publication, _ map[string]bool) error {
+			p := pub.Progress
+			switch attempt {
+			case 0:
+				p.Accepted["a"] = true
+				p.Shared["group/work"] = "a"
+				p.Processed = true
+				return errors.New("b full")
+			case 1:
+				require.True(t, p.Accepted["a"])
+				require.False(t, p.Accepted["b"])
+				require.Equal(t, "a", p.Shared["group/work"])
+				require.True(t, p.Processed)
+			default:
+				t.Fatal("completed forward ran again")
+			}
+			return nil
+		}
+		ack, err := NewServer("dst", m).ForwardPublish(context.Background(), req)
+		if attempt == 0 {
+			require.ErrorContains(t, err, "b full")
+		} else {
+			require.NoError(t, err)
+			require.True(t, ack.Success)
+			require.Empty(t, m.outbox.partial)
+		}
+		require.NoError(t, m.CloseForwarding())
+	}
+}

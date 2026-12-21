@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -26,7 +27,17 @@ const (
 var (
 	pendingBucket  = []byte("pending")
 	receiptsBucket = []byte("received")
+	partialBucket  = []byte("partial")
 )
+
+// ForwardProgress belongs to a single inbound message ID. Its callback is
+// serialized by accept, including while the previous attempt is checkpointed.
+// Keep IDs rather than mailbox pointers so retries can cross reconnections.
+type ForwardProgress struct {
+	Accepted  map[string]bool   // client ID -> already admitted to a queue
+	Shared    map[string]string // shared filter -> selected client ID
+	Processed bool              // rule and integration callbacks already ran
+}
 
 type forwardRecord struct {
 	seq uint64
@@ -52,13 +63,15 @@ type outbox struct {
 	seen      map[string]bool
 	order     []string
 	active    map[string]chan struct{}
+	partial   map[string]*ForwardProgress
 }
 
 func newOutbox() *outbox {
 	ctx, cancel := context.WithCancel(context.Background())
 	return &outbox{
 		ctx: ctx, cancel: cancel, queues: make(map[string][]forwardRecord),
-		slots: make(chan struct{}, 32), seen: make(map[string]bool), active: make(map[string]chan struct{}),
+		partial: make(map[string]*ForwardProgress),
+		slots:   make(chan struct{}, 32), seen: make(map[string]bool), active: make(map[string]chan struct{}),
 	}
 }
 
@@ -80,6 +93,20 @@ func (m *Manager) OpenForwardStore(dir string) error {
 	err = db.Update(func(tx *bolt.Tx) error {
 		q, err := tx.CreateBucketIfNotExists(pendingBucket)
 		if err != nil {
+			return err
+		}
+		partial, err := tx.CreateBucketIfNotExists(partialBucket)
+		if err != nil {
+			return err
+		}
+		if err = partial.ForEach(func(k, v []byte) error {
+			var p ForwardProgress
+			if json.Unmarshal(v, &p) != nil || p.Accepted == nil || p.Shared == nil {
+				return errors.New("invalid partial forward receipt")
+			}
+			o.partial[string(k)] = &p
+			return nil
+		}); err != nil {
 			return err
 		}
 		r, err := tx.CreateBucketIfNotExists(receiptsBucket)
@@ -257,9 +284,9 @@ func (m *Manager) sendRecord(record forwardRecord) error {
 
 // accept deduplicates retries and concurrent duplicate RPCs. A failed
 // callback is never cached as a success.
-func (o *outbox) accept(ctx context.Context, id string, deliver func() error) error {
+func (o *outbox) accept(ctx context.Context, id string, deliver func(*ForwardProgress) error) error {
 	if id == "" {
-		return deliver()
+		return deliver(nil)
 	}
 	o.receiptMu.Lock()
 	for {
@@ -283,21 +310,44 @@ func (o *outbox) accept(ctx context.Context, id string, deliver func() error) er
 		}
 		o.receiptMu.Lock()
 	}
+	progress := o.partial[id]
+	if progress == nil {
+		if len(o.partial) >= maxForwards {
+			o.receiptMu.Unlock()
+			return errors.New("too many incomplete forwards")
+		}
+		progress = &ForwardProgress{Accepted: make(map[string]bool), Shared: make(map[string]string)}
+		o.partial[id] = progress
+	}
 	done := make(chan struct{})
 	o.active[id] = done
 	o.receiving.Add(1)
 	defer o.receiving.Done()
 	o.receiptMu.Unlock()
-	err := deliver()
+	err := deliver(progress)
 	o.receiptMu.Lock()
 	defer o.receiptMu.Unlock()
 	delete(o.active, id)
 	close(done)
 	if err != nil {
+		// No success receipt until *all* local destinations accepted. Save
+		// partial success before returning the error to the sending node.
+		if o.db != nil {
+			raw, encodeErr := json.Marshal(progress)
+			if encodeErr != nil {
+				return errors.Join(err, encodeErr)
+			}
+			err = errors.Join(err, o.db.Update(func(tx *bolt.Tx) error {
+				return tx.Bucket(partialBucket).Put([]byte(id), raw)
+			}))
+		}
 		return err
 	}
 	if o.db != nil {
 		err = o.db.Update(func(tx *bolt.Tx) error {
+			if err := tx.Bucket(partialBucket).Delete([]byte(id)); err != nil {
+				return err
+			}
 			r := tx.Bucket(receiptsBucket)
 			key, err := r.NextSequence()
 			if err != nil {
@@ -315,6 +365,7 @@ func (o *outbox) accept(ctx context.Context, id string, deliver func() error) er
 			return err
 		}
 	}
+	delete(o.partial, id)
 	o.seen[id] = true
 	o.order = append(o.order, id)
 	if len(o.order) > receiptWindow {

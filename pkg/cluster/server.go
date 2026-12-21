@@ -126,8 +126,9 @@ func (s *Server) ForwardPublish(ctx context.Context, req *clusterpb.PublishForwa
 			groups[group] = true
 		}
 	}
-	err := s.manager.outbox.accept(ctx, req.MessageId, func() error {
+	err := s.manager.outbox.accept(ctx, req.MessageId, func(progress *ForwardProgress) error {
 		if s.manager.AcceptPublication != nil {
+			pub.Progress = progress
 			return s.manager.AcceptPublication(pub, groups)
 		}
 		if s.manager.LocalPublicationFunc == nil && s.manager.LocalPublishFunc == nil && s.manager.LocalSharedPublishFunc == nil {

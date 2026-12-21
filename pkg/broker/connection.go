@@ -24,6 +24,7 @@ import (
 	"github.com/turtacn/grovemq/pkg/actor"
 	"github.com/turtacn/grovemq/pkg/persistent"
 	"github.com/turtacn/grovemq/pkg/session"
+	"github.com/turtacn/grovemq/pkg/topic"
 )
 
 // clientConn owns a single write deadline shared by control packets and
@@ -134,9 +135,39 @@ func (b *Broker) unsubscribe(filter string, mb *actor.Mailbox) {
 	b.withdrawIfEmpty(filter)
 }
 
+// Restore only ordinary subscriptions. A shared member must be connected
+// to participate in the group's selection.
+func (b *Broker) restoreOfflineRoutes() {
+	b.routesMu.Lock()
+	defer b.routesMu.Unlock()
+	b.persistentSessionMgr.SetExpiryCallback(b.recheckRoutes)
+	filters := make(map[string]struct{})
+	b.persistentSessionMgr.ForEachSession(func(ps *persistent.PersistentSession) {
+		if !ps.Connected && !ps.CleanSession {
+			for filter := range ps.Subscriptions {
+				if !topic.IsSharedFilter(filter) {
+					filters[filter] = struct{}{}
+				}
+			}
+		}
+	})
+	for filter := range filters {
+		b.cluster.RegisterRoute(filter, b.nodeID)
+	}
+}
+
+func (b *Broker) recheckRoutes(filters map[string]struct{}) {
+	b.routesMu.Lock()
+	defer b.routesMu.Unlock()
+	for filter := range filters {
+		b.withdrawIfEmpty(filter)
+	}
+}
+
 // Caller holds routesMu.
 func (b *Broker) withdrawIfEmpty(filter string) {
-	if b.cluster != nil && !b.topics.HasFilter(filter) {
+	if b.cluster != nil && !b.topics.HasFilter(filter) &&
+		(topic.IsSharedFilter(filter) || !b.persistentSessionMgr.HasDurableFilter(filter)) {
 		b.cluster.UnregisterRoute(filter, b.nodeID)
 	}
 }
