@@ -47,6 +47,7 @@ import (
 	"github.com/turtacn/grovemq/pkg/blacklist"
 	"github.com/turtacn/grovemq/pkg/cluster"
 	"github.com/turtacn/grovemq/pkg/connector"
+	"github.com/turtacn/grovemq/pkg/edge"
 	"github.com/turtacn/grovemq/pkg/hooks"
 	"github.com/turtacn/grovemq/pkg/integration"
 	"github.com/turtacn/grovemq/pkg/metrics"
@@ -69,6 +70,7 @@ import (
 // session management, cluster communication, authentication, retained messages,
 // and connector management.
 type Broker struct {
+	edge       *edge.Sync
 	shadows    *shadow.Store
 	traces     *deliveryHistory
 	sup        supervisor.Supervisor
@@ -2082,6 +2084,15 @@ func (b *Broker) processPublish(clientID, resolvedTopic string, payload []byte, 
 	if b.shadows != nil && strings.HasPrefix(resolvedTopic, shadowPrefix) {
 		return b.reportShadow(clientID, resolvedTopic, payload, retain)
 	}
+	if b.edge != nil {
+		if err := b.edge.Enqueue(edge.Publication{Topic: resolvedTopic, Payload: payload, QoS: publishQoS, Retain: retain, Properties: userProperties, ResponseTopic: responseTopic, CorrelationData: correlationData, ContentType: contentType}); err != nil {
+			return err
+		}
+	}
+	return b.acceptPublish(clientID, resolvedTopic, payload, publishQoS, retain, userProperties, responseTopic, correlationData, contentType)
+}
+
+func (b *Broker) acceptPublish(clientID, resolvedTopic string, payload []byte, publishQoS byte, retain bool, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) error {
 	if retain {
 		log.Printf("[DEBUG] PUBLISH with RETAIN flag from client %s to topic %s", clientID, resolvedTopic)
 		ctx := context.Background()
