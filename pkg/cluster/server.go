@@ -116,7 +116,6 @@ func (s *Server) ForwardPublish(ctx context.Context, req *clusterpb.PublishForwa
 		return peer.ForwardPublish(ctx, req)
 	}
 	pub := Publication{
-		TraceID: req.MessageId, FromNode: req.FromNode,
 		Topic: req.Topic, Payload: req.Payload, QoS: byte(req.Qos), UserProperties: req.UserProperties,
 		ResponseTopic: req.ResponseTopic, CorrelationData: req.CorrelationData, ContentType: req.ContentType,
 	}
@@ -129,6 +128,7 @@ func (s *Server) ForwardPublish(ctx context.Context, req *clusterpb.PublishForwa
 	}
 	err := s.manager.outbox.accept(ctx, req.MessageId, func(progress *ForwardProgress) error {
 		if s.manager.AcceptPublication != nil {
+			pub.TraceID, pub.FromNode = req.MessageId, req.FromNode
 			pub.Progress = progress
 			return s.manager.AcceptPublication(pub, groups)
 		}
