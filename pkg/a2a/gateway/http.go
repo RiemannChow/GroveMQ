@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	a2ametrics "github.com/turtacn/grovemq/pkg/a2a"
+	"github.com/turtacn/grovemq/pkg/a2a/scheduler"
 	"github.com/turtacn/grovemq/pkg/a2a/schema"
 	"github.com/turtacn/grovemq/pkg/a2a/task"
 	"github.com/turtacn/grovemq/pkg/hooks"
@@ -56,6 +57,7 @@ type AuthConfig struct {
 
 // Handler serves POST /a2a/v1/{org}/{unit}/{agent} JSON-RPC requests.
 type Handler struct {
+	scheduler    *scheduler.Scheduler
 	bridge       Bridge
 	streamBridge StreamBridge
 	lookup       AgentLookup
@@ -177,6 +179,16 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	req.Method = method
 
+	slot, ok := h.schedule(w, r, address, req)
+	if !ok {
+		return
+	}
+	succeeded := false
+	if slot != nil {
+		address = slot.Address
+		defer func() { slot.Finish(succeeded) }()
+	}
+
 	if result, rpcErr, handled := serveCompatibilityMethod(h.compat, req, address, principal); handled {
 		if rpcErr != nil {
 			a2ametrics.IncGatewayRequest(method, "rpc_error")
@@ -232,6 +244,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Mirror successful Task results into the durable store so the state
 		// and its artifacts survive a broker restart or an agent going offline.
 		h.mirrorTaskResult(address, resp.Result)
+		succeeded = true
 	}
 	if resp != nil && resp.Error != nil {
 		a2ametrics.IncGatewayRequest(method, "rpc_error")

@@ -36,6 +36,7 @@ import (
 
 	"github.com/turtacn/grovemq/pkg/a2a/gateway"
 	"github.com/turtacn/grovemq/pkg/a2a/registry"
+	"github.com/turtacn/grovemq/pkg/a2a/scheduler"
 	"github.com/turtacn/grovemq/pkg/a2a/schema"
 	"github.com/turtacn/grovemq/pkg/a2a/task"
 	"github.com/turtacn/grovemq/pkg/admin"
@@ -356,7 +357,10 @@ func main() {
 		log.Fatalf("Failed to configure A2A Registry: %v", err)
 	}
 	configureA2ARequestAuth(b, cfg.Broker.A2ARequestAuth)
+	var dispatch *scheduler.Scheduler
 	if a2aRegistry != nil {
+		dispatch = scheduler.New(a2aRegistry)
+		adminAPI.Mount(dispatch.RegisterRoutes)
 		warmUpA2ARegistry(context.Background(), b, a2aRegistry)
 	}
 
@@ -391,7 +395,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to create dashboard server: %v", err)
 	}
-	configureA2AGateway(dashboardServer, cfg.Broker.A2AGateway, cfg.Broker.MQTTPort, a2aRegistry, b.GetStateStore())
+	configureA2AGateway(dashboardServer, cfg.Broker.A2AGateway, cfg.Broker.MQTTPort, a2aRegistry, b.GetStateStore(), dispatch)
 
 	// --- Start MQTT Broker ---
 	go func() {
@@ -546,7 +550,7 @@ func a2aMountpointRisk(bindingURL string) bool {
 // snapshot of the configuration at startup; changing it requires a restart.
 // A failure to create an explicitly enabled gateway is fatal so operators do
 // not silently lose the advertised HTTP endpoint.
-func configureA2AGateway(dashboardServer *dashboard.Server, cfg config.A2AGatewayConfig, mqttPort string, a2aRegistry *registry.Registry, stateStore storage.Store) {
+func configureA2AGateway(dashboardServer *dashboard.Server, cfg config.A2AGatewayConfig, mqttPort string, a2aRegistry *registry.Registry, stateStore storage.Store, dispatch *scheduler.Scheduler) {
 	if !cfg.Enabled {
 		log.Printf("[A2A] HTTP JSON-RPC gateway is disabled (start with broker.a2a_gateway.enabled=true)")
 		return
@@ -583,6 +587,7 @@ func configureA2AGateway(dashboardServer *dashboard.Server, cfg config.A2AGatewa
 	}
 	_ = streamBridge.Hub().StartJanitor(time.Minute)
 	a2aHandler := gateway.NewStreamHandler(bridge, streamBridge, lookup, auth)
+	a2aHandler.SetScheduler(dispatch)
 	// A2A 1.0 optional methods are answered locally. Capabilities and extended
 	// cards come from the registered Agent Card so each agent decides for
 	// itself; with the Registry disabled the global flags stay false.
