@@ -55,6 +55,7 @@ import (
 	"github.com/turtacn/grovemq/pkg/retainer"
 	"github.com/turtacn/grovemq/pkg/rules"
 	"github.com/turtacn/grovemq/pkg/session"
+	"github.com/turtacn/grovemq/pkg/shadow"
 	"github.com/turtacn/grovemq/pkg/storage"
 	"github.com/turtacn/grovemq/pkg/storage/bolt"
 	"github.com/turtacn/grovemq/pkg/storage/messages"
@@ -68,6 +69,7 @@ import (
 // session management, cluster communication, authentication, retained messages,
 // and connector management.
 type Broker struct {
+	shadows    *shadow.Store
 	traces     *deliveryHistory
 	sup        supervisor.Supervisor
 	sessions   storage.Store
@@ -371,6 +373,10 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 		b.RouteToLocalSubscribersWithQoS(topic, payload, qos)
 		return nil
 	}))
+
+	if os.Getenv("GROVEMQ_SHADOWS") == "1" {
+		b.shadows = shadow.New(sessionStore)
+	}
 
 	// Setup republish callback for rule engine
 	b.setupRepublishCallback()
@@ -1185,6 +1191,7 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 					b.subscribe(filter, clientID, sessionMailbox, qos)
 				}
 				b.drainPending(persistentSession, sessionMailbox)
+				b.sendShadow(clientID, "")
 			}
 
 			keepAlive = connectKeepAlive
@@ -1393,6 +1400,14 @@ func (b *Broker) serveConnection(ctx context.Context, raw net.Conn, certIdentity
 
 				// Send retained messages for each subscription
 				b.sendRetainedMessages(clientID, sessionMailbox, accepted)
+				if b.shadows != nil {
+					for _, sub := range accepted {
+						if sub.Filter == shadowPrefix+clientID+"/delta" {
+							b.sendShadow(clientID, "")
+							break
+						}
+					}
+				}
 			}
 
 		case packets.Publish:
@@ -2064,6 +2079,9 @@ func (b *Broker) fireClientDisconnected(ctx context.Context, clientID, reason st
 
 // processPublish runs routing and queue updates on the publishing connection.
 func (b *Broker) processPublish(clientID, resolvedTopic string, payload []byte, publishQoS byte, retain bool, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) error {
+	if b.shadows != nil && strings.HasPrefix(resolvedTopic, shadowPrefix) {
+		return b.reportShadow(clientID, resolvedTopic, payload, retain)
+	}
 	if retain {
 		log.Printf("[DEBUG] PUBLISH with RETAIN flag from client %s to topic %s", clientID, resolvedTopic)
 		ctx := context.Background()
