@@ -17,6 +17,7 @@ package task
 import (
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"sort"
 	"strings"
 	"sync"
@@ -37,6 +38,9 @@ type Store struct {
 	backend storage.Store
 	mu      sync.RWMutex
 	keys    map[string]struct{}
+	// Serialize read-modify-write with replacement and deletion of the same
+	// task. Fixed stripes keep the lock count independent of task churn.
+	writes [64]sync.Mutex
 }
 
 // NewStore wraps a key-value backend. A nil backend yields a disabled store
@@ -81,6 +85,12 @@ func (s *Store) hydrateKeys() error {
 	})
 }
 
+func (s *Store) writeLock(address, taskID string) *sync.Mutex {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key(address, taskID)))
+	return &s.writes[h.Sum32()%uint32(len(s.writes))]
+}
+
 // Save writes a task, replacing any previous record with the same address and
 // ID. A timestamp is stamped on the status when the caller left it empty so
 // persisted records always carry a meaningful ordering hint.
@@ -88,6 +98,13 @@ func (s *Store) Save(address string, t *Task) error {
 	if !s.Enabled() || t == nil || t.ID == "" {
 		return nil
 	}
+	lock := s.writeLock(address, t.ID)
+	lock.Lock()
+	defer lock.Unlock()
+	return s.saveLocked(address, t)
+}
+
+func (s *Store) saveLocked(address string, t *Task) error {
 	if t.Status.Timestamp == "" {
 		t.Status.Timestamp = time.Now().UTC().Format(time.RFC3339)
 	}
@@ -131,14 +148,38 @@ func (s *Store) Get(address, taskID string) (*Task, bool) {
 // one operation. This is the durable counterpart of the streaming artifact
 // events emitted over MQTT.
 func (s *Store) AddArtifact(address, taskID string, a Artifact) (*Task, error) {
+	if !s.Enabled() {
+		return nil, fmt.Errorf("a2a store: task %s not found", taskID)
+	}
+	lock := s.writeLock(address, taskID)
+	lock.Lock()
+	defer lock.Unlock()
 	t, ok := s.Get(address, taskID)
 	if !ok {
 		return nil, fmt.Errorf("a2a store: task %s not found", taskID)
 	}
+	for _, existing := range t.Artifacts {
+		if existing.ArtifactID == a.ArtifactID && a.ArtifactID != "" {
+			// Replaying the same output is safe. Conflicting output must
+			// not silently replace an artifact that was already accepted.
+			old, err := json.Marshal(existing)
+			if err != nil {
+				return nil, err
+			}
+			next, err := json.Marshal(a)
+			if err != nil {
+				return nil, err
+			}
+			if string(old) != string(next) {
+				return nil, fmt.Errorf("a2a store: conflicting artifact %s", a.ArtifactID)
+			}
+			return t, nil
+		}
+	}
 	if err := t.AddArtifact(a); err != nil {
 		return nil, err
 	}
-	if err := s.Save(address, t); err != nil {
+	if err := s.saveLocked(address, t); err != nil {
 		return nil, err
 	}
 	return t, nil
@@ -147,6 +188,12 @@ func (s *Store) AddArtifact(address, taskID string, a Artifact) (*Task, error) {
 // SetState transitions a persisted task using the A2A state machine, so an
 // illegal transition cannot silently overwrite durable state.
 func (s *Store) SetState(address, taskID string, state TaskState) (*Task, error) {
+	if !s.Enabled() {
+		return nil, fmt.Errorf("a2a store: task %s not found", taskID)
+	}
+	lock := s.writeLock(address, taskID)
+	lock.Lock()
+	defer lock.Unlock()
 	t, ok := s.Get(address, taskID)
 	if !ok {
 		return nil, fmt.Errorf("a2a store: task %s not found", taskID)
@@ -154,7 +201,7 @@ func (s *Store) SetState(address, taskID string, state TaskState) (*Task, error)
 	if err := t.Transition(state); err != nil {
 		return nil, err
 	}
-	if err := s.Save(address, t); err != nil {
+	if err := s.saveLocked(address, t); err != nil {
 		return nil, err
 	}
 	return t, nil
@@ -165,6 +212,9 @@ func (s *Store) Delete(address, taskID string) bool {
 	if !s.Enabled() {
 		return false
 	}
+	lock := s.writeLock(address, taskID)
+	lock.Lock()
+	defer lock.Unlock()
 	k := key(address, taskID)
 	if err := s.backend.Delete(k); err != nil {
 		return false

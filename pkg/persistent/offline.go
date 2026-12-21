@@ -121,19 +121,25 @@ func (omm *OfflineMessageManager) QueueMessageForOfflineClients(topic string, pa
 // QueuePublicationForOfflineClients snapshots the grant and appends the whole
 // MQTT publication while holding the same lock as session resumption.
 func (omm *OfflineMessageManager) QueuePublicationForOfflineClients(pub QueuedMessage, matcher TopicMatcher) error {
+	return omm.QueueUnaccepted(pub, matcher, nil)
+}
+
+// QueueUnaccepted shares a forward's accepted set with the online path. The
+// caller owns the set and serializes attempts for the same publication.
+func (omm *OfflineMessageManager) QueueUnaccepted(pub QueuedMessage, matcher TopicMatcher, accepted map[string]bool) error {
 	var queueErr error
 	sm := omm.sessionManager
 	sm.activeSessions.Range(func(_, value any) bool {
 		ps := value.(*PersistentSession)
 		ps.mu.Lock()
 		defer ps.mu.Unlock()
-		if ps.Connected || ps.CleanSession || ps.expired(time.Now()) || sm.GetSession(ps.ClientID) != ps {
+		if accepted[ps.ClientID] || ps.Connected || ps.CleanSession || ps.expired(time.Now()) || sm.GetSession(ps.ClientID) != ps {
 			return true
 		}
 		matched := false
 		var grant byte
 		for filter, qos := range ps.Subscriptions {
-			if matcher.Matches(pub.Topic, filter) {
+			if !strings.HasPrefix(filter, "$share/") && matcher.Matches(pub.Topic, filter) {
 				matched = true
 				grant = max(grant, qos)
 			}
@@ -143,6 +149,8 @@ func (omm *OfflineMessageManager) QueuePublicationForOfflineClients(pub QueuedMe
 			copy.QoS = min(pub.QoS, grant)
 			if err := sm.enqueueLocked(ps, &copy, true); err != nil {
 				queueErr = errors.Join(queueErr, fmt.Errorf("queue for %s: %w", ps.ClientID, err))
+			} else if accepted != nil {
+				accepted[ps.ClientID] = true
 			}
 		}
 		return true

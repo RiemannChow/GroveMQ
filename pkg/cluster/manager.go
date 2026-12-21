@@ -23,6 +23,7 @@ import (
 	"encoding/gob"
 	"errors"
 	"log"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -192,18 +193,6 @@ func (m *Manager) SetCoreNodes(ids []string, addrs map[string]string) {
 	m.mu.Unlock()
 }
 
-// isCorePeer reports whether the given peer ID is a known Core node.
-func (m *Manager) isCorePeer(id string) bool {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	for _, c := range m.coreNodes {
-		if c == id {
-			return true
-		}
-	}
-	return false
-}
-
 // IsDegraded reports whether a Replicant currently has no reachable Core and is
 // therefore serving only its local state.
 func (m *Manager) IsDegraded() bool {
@@ -356,6 +345,8 @@ func (m *Manager) CoreNodeIDs() []string {
 // Publication carries MQTT properties through direct forwards and relays.
 // Its slices and map are immutable for the lifetime of the forward.
 type Publication struct {
+	// Progress is receiver-local and never goes on the wire.
+	Progress        *ForwardProgress
 	Topic           string
 	Payload         []byte
 	QoS             byte
@@ -490,7 +481,7 @@ func (m *Manager) registerRouteWithCore(filter, nodeID string, remove bool) {
 	m.mu.RLock()
 	var corePeer *Client
 	for id, c := range m.peers {
-		if m.isCorePeer(id) {
+		if slices.Contains(m.coreNodes, id) {
 			corePeer = c
 			break
 		}
@@ -1103,7 +1094,7 @@ func (m *Manager) updateDegraded() {
 	m.mu.RLock()
 	hasLiveCore := false
 	for id := range m.peers {
-		if m.isCorePeer(id) {
+		if slices.Contains(m.coreNodes, id) {
 			if addr, ok := m.coreAddrs[id]; ok && m.ping(addr) {
 				hasLiveCore = true
 				break

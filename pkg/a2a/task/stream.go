@@ -16,7 +16,6 @@ package task
 
 import (
 	"fmt"
-	"sort"
 	"sync"
 	"time"
 )
@@ -179,39 +178,32 @@ func (h *StreamHub) Subscribe(address, taskID string, current *Task) (*Stream, e
 		key:     key,
 		address: address,
 		taskID:  taskID,
-		events:  make(chan StreamEvent, h.bufferSize),
+		events:  make(chan StreamEvent, h.bufferSize+1),
 		done:    make(chan struct{}),
 	}
 
-	h.mu.RLock()
-	alreadyClosed := h.closed[key]
-	h.mu.RUnlock()
-	if alreadyClosed {
-		// A terminal task still receives one final snapshot as its first event.
-		if current != nil {
-			event := StreamEvent{
-				Kind:      StreamEventStatus,
-				Address:   address,
-				TaskID:    taskID,
-				Task:      cloneTask(current),
-				Final:     true,
-				Timestamp: time.Now().UTC().Format(time.RFC3339),
-			}
-			s.events <- event
+	// Register and enqueue the initial snapshot in one critical section.
+	// A concurrent terminal publish must see this subscriber or close it.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	closed := h.closed[key]
+	if current != nil {
+		event := StreamEvent{
+			Kind: StreamEventStatus, Address: address, TaskID: taskID,
+			Task: cloneTask(current), Final: closed || IsTerminal(current.Status.State),
+			Timestamp: time.Now().UTC().Format(time.RFC3339),
 		}
+		s.events <- event
+		closed = event.Final
+	}
+	if closed {
 		s.close()
 		return s, nil
 	}
-	h.mu.Lock()
 	if h.streams[key] == nil {
 		h.streams[key] = make(map[*Stream]struct{})
 	}
 	h.streams[key][s] = struct{}{}
-	h.mu.Unlock()
-
-	if current != nil {
-		_ = h.PublishStatus(address, current)
-	}
 	return s, nil
 }
 
@@ -327,41 +319,24 @@ func cloneTask(t *Task) *Task {
 func (h *StreamHub) publish(event StreamEvent, terminal bool) {
 	key := event.Address + "/" + event.TaskID
 
-	h.mu.RLock()
-	streams := make([]*Stream, 0, len(h.streams[key]))
+	// Only the hub writes to events, under this lock. Reserve the extra
+	// slot for the single final status, even if a reader stops draining.
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.closed[key] {
+		return
+	}
 	for s := range h.streams[key] {
-		streams = append(streams, s)
-	}
-	closed := h.closed[key]
-	h.mu.RUnlock()
-
-	// Stable delivery order across tests and embedded agents.
-	sort.Slice(streams, func(i, j int) bool {
-		return streams[i].address+streams[i].taskID < streams[j].address+streams[j].taskID
-	})
-
-	for _, s := range streams {
-		select {
-		case s.events <- event:
-		default:
-			// A slow in-process subscriber must not block the hot path.
+		if terminal || len(s.events) < h.bufferSize {
+			s.events <- event
 		}
-	}
-
-	if terminal {
-		h.mu.Lock()
-		h.closed[key] = true
-		h.closedAt[key] = time.Now()
-		for _, s := range streams {
-			delete(h.streams[key], s)
+		if terminal {
 			s.close()
 		}
+	}
+	if terminal {
+		h.closed[key] = true
+		h.closedAt[key] = time.Now()
 		delete(h.streams, key)
-		h.mu.Unlock()
-	} else if closed {
-		// The task already ended; do not deliver events to a closed stream.
-		for _, s := range streams {
-			s.Close()
-		}
 	}
 }

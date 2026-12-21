@@ -52,6 +52,16 @@ func ParseSharedFilter(filter string) (group, topic string, err error) {
 //
 // Callers must hold no lock; the method takes Store.mu.RLock itself.
 func (s *Store) GetSubscribersForGroups(topic string, groups map[string]bool) []*Subscription {
+	return s.selectSubscribers(topic, groups, false, nil, nil)
+}
+
+// GetSubscribersForForward pins round-robin choices across retries of one
+// forward. A nil scope permits every group, an empty one only plain filters.
+func (s *Store) GetSubscribersForForward(topic string, groups map[string]bool, selected map[string]string, accepted map[string]bool) []*Subscription {
+	return s.selectSubscribers(topic, groups, groups == nil, selected, accepted)
+}
+
+func (s *Store) selectSubscribers(topic string, groups map[string]bool, allGroups bool, selected map[string]string, accepted map[string]bool) []*Subscription {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
@@ -62,18 +72,39 @@ func (s *Store) GetSubscribersForGroups(topic string, groups map[string]bool) []
 		}
 	}
 
-	if len(groups) > 0 {
-		for _, sharedSub := range s.sharedSubscriptions {
-			if !groups[sharedSub.Group] || len(sharedSub.Mailboxes) == 0 {
+	if allGroups || len(groups) > 0 {
+		for key, sharedSub := range s.sharedSubscriptions {
+			if (!allGroups && !groups[sharedSub.Group]) || len(sharedSub.Mailboxes) == 0 {
 				continue
 			}
 			if !matchesTopicFilter(topic, sharedSub.Topic) {
 				continue
 			}
+			if id, ok := selected[key]; ok {
+				if accepted[id] {
+					continue
+				}
+				var previous *Subscription
+				for _, candidate := range sharedSub.Mailboxes {
+					if candidate.ClientID == id {
+						previous = candidate
+						break
+					}
+				}
+				if previous != nil {
+					allSubs = append(allSubs, previous)
+					continue
+				}
+				// An unserved member left. Pick a live replacement below.
+			}
 			// Same atomic cursor discipline as getSharedSubscribersForTopic:
 			// NextIndex is read under a shared lock and shared by all readers.
 			idx := atomic.AddUint32(&sharedSub.NextIndex, 1) - 1
-			allSubs = append(allSubs, sharedSub.Mailboxes[int(idx%uint32(len(sharedSub.Mailboxes)))])
+			member := sharedSub.Mailboxes[int(idx%uint32(len(sharedSub.Mailboxes)))]
+			if selected != nil {
+				selected[key] = member.ClientID
+			}
+			allSubs = append(allSubs, member)
 		}
 	}
 
