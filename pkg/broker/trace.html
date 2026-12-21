@@ -1,0 +1,27 @@
+<!DOCTYPE html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Delivery timeline · GroveMQ</title>
+<style>
+body{margin:4vw auto;width:min(94%,1080px);color:#15352c;background:#f6f8f6;font:15px system-ui}main{display:grid;grid-template-columns:minmax(250px,34%) 1fr;gap:24px}section,aside{min-width:0}a{color:#107356}input,button{border:1px solid #ceddd6;font:inherit;border-radius:6px;padding:9px;background:white;color:inherit;max-width:100%}button{cursor:pointer}button:hover{background:#daf3e8}#list button{display:block;width:100%;text-align:left;margin-top:6px;overflow-wrap:anywhere}#list{max-height:68vh;overflow:auto}ol{list-style:none;padding:0}li{border-left:3px solid #31a47b;padding:10px 14px;background:white;margin-bottom:2px;overflow-wrap:anywhere}small{color:#536b65;display:block;font:13px monospace;margin:4px 0}h2{overflow-wrap:anywhere}@media(max-width:700px){main{display:block}#list{max-height:32vh}}</style>
+<a href="/dashboard">GroveMQ / Dashboard</a><h1>Delivery timeline</h1>
+<main><aside><form id="filter"><input id="topic" placeholder="Exact topic" size="16"> <button>Refresh</button></form><div id="list"></div></aside>
+<section><form id="find"><input id="key" required placeholder="Message ID"> <button>Inspect</button></form><h2 id="title">Select a message</h2><p id="meta"></p><ol id="events"></ol>
+<form id="replay" hidden><input required id="client" placeholder="Subscribed client ID"> <button>Replay to client</button></form><p id="notice" role="status"></p></section></main>
+<script>
+const el=id=>document.getElementById(id),base='/api/v5/traces'
+function item(tag,value,parent){const n=document.createElement(tag);n.textContent=value;parent.append(n);return n}
+async function request(path,method='GET'){const r=await fetch(base+path,{method});if(!r.ok)throw Error(await r.text());return r.json()}
+function showError(e){el('notice').textContent=e.message}
+async function inspect(id){
+ el('key').value=id;el('replay').hidden=true;el('notice').textContent=''
+ const t=await request('/'+encodeURIComponent(id));if(el('key').value!==id)return
+ el('title').textContent=t.topic;el('meta').textContent=[t.node,'QoS '+t.qos,t.bytes+' bytes',t.omitted?t.omitted+' events omitted':''].join('  ')
+ el('events').replaceChildren()
+ for(const e of t.events){const line=item('li',e.stage+'  '+(e.target||''),el('events'));item('small',e.time+'  '+(e.detail||''),line)}
+ el('replay').hidden=!t.replayable;el('replay').dataset.id=id
+}
+async function refresh(){const rows=await request('?topic='+encodeURIComponent(el('topic').value));el('list').replaceChildren();if(!rows.length)item('p','No matching messages',el('list'));for(const row of rows){const b=item('button',row.topic,el('list'));item('small',row.id,b);b.onclick=()=>inspect(row.id).catch(showError)}}
+el('filter').onsubmit=e=>{e.preventDefault();refresh().catch(showError)}
+el('find').onsubmit=e=>{e.preventDefault();inspect(el('key').value).catch(showError)}
+el('replay').onsubmit=async e=>{e.preventDefault();const client=el('client').value;if(!confirm('Send a new copy to '+client+'?'))return;try{const next=await request('/'+encodeURIComponent(e.target.dataset.id)+'/replay?client='+encodeURIComponent(client),'POST');await refresh();await inspect(next.id)}catch(err){showError(err)}}
+refresh().catch(showError)
+</script></html>

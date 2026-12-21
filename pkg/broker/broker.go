@@ -68,6 +68,7 @@ import (
 // session management, cluster communication, authentication, retained messages,
 // and connector management.
 type Broker struct {
+	traces     *deliveryHistory
 	sup        supervisor.Supervisor
 	sessions   storage.Store
 	stateStore storage.Store // durable session store, shared with A2A task persistence
@@ -285,6 +286,13 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 
 	// Create persistent session manager
 	persistentConfig := persistent.DefaultConfig()
+	history := newDeliveryHistory(nodeID)
+	if history != nil {
+		persistentConfig.Trace = history.record
+		if clusterMgr != nil {
+			clusterMgr.OnForward = history.record
+		}
+	}
 	if clusterMgr != nil {
 		persistentConfig.NodeID = nodeID
 	}
@@ -300,6 +308,7 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 		sup:        supervisor.NewOneForOneSupervisor(),
 		sessions:   storage.NewMemStore(),
 		stateStore: sessionStore,
+		traces:     history,
 		topics:     topic.NewStore(),
 		cluster:    clusterMgr,
 		nodeID:     nodeID,
@@ -2064,7 +2073,10 @@ func (b *Broker) processPublish(clientID, resolvedTopic string, payload []byte, 
 	}
 
 	// Route the published message to subscribers with request-response properties
-	if err := b.routePublishWithRequestResponse(resolvedTopic, payload, publishQoS, userProperties, responseTopic, correlationData, contentType); err != nil {
+	pub := cluster.Publication{Topic: resolvedTopic, Payload: payload, QoS: publishQoS, UserProperties: userProperties, ResponseTopic: responseTopic, CorrelationData: correlationData, ContentType: contentType}
+	pub.TraceID = b.traces.begin(pub, clientID)
+	if err := b.routePublication(pub); err != nil {
+		b.traces.record(pub.TraceID, "route_error", "", err.Error())
 		return err
 	}
 
@@ -2074,7 +2086,7 @@ func (b *Broker) processPublish(clientID, resolvedTopic string, payload []byte, 
 	// Queue message for offline subscribers
 	matcher := &persistent.BasicTopicMatcher{}
 	return b.offlineMessageMgr.QueuePublicationForOfflineClients(persistent.QueuedMessage{
-		Topic: resolvedTopic, Payload: payload, QoS: publishQoS, Retain: retain,
+		TraceID: pub.TraceID, Topic: resolvedTopic, Payload: payload, QoS: publishQoS, Retain: retain,
 		UserProperties: userProperties, ResponseTopic: responseTopic, CorrelationData: correlationData, ContentType: contentType,
 	}, matcher)
 }
@@ -2102,6 +2114,10 @@ func (b *Broker) routePublishWithRequestResponse(topicName string, payload []byt
 		Topic: topicName, Payload: payload, QoS: publishQoS, UserProperties: userProperties,
 		ResponseTopic: responseTopic, CorrelationData: correlationData, ContentType: contentType,
 	}
+	return b.routePublication(pub)
+}
+
+func (b *Broker) routePublication(pub cluster.Publication) error {
 	var groups map[string]bool
 	if b.cluster != nil {
 		var err error
@@ -2123,11 +2139,12 @@ func (b *Broker) deliverToSubscriber(sub *topic.Subscription, msg session.Publis
 	if msg.QoS > 0 && b.persistentSessionMgr != nil {
 		if ps := b.persistentSessionMgr.GetSession(sub.ClientID); ps != nil {
 			err := b.schedule(ps, sub.Mailbox, &persistent.QueuedMessage{
-				Topic: msg.Topic, Payload: msg.Payload, QoS: msg.QoS, Retain: msg.Retain,
+				TraceID: msg.TraceID, Topic: msg.Topic, Payload: msg.Payload, QoS: msg.QoS, Retain: msg.Retain,
 				UserProperties: msg.UserProperties, ResponseTopic: msg.ResponseTopic,
 				CorrelationData: msg.CorrelationData, ContentType: msg.ContentType,
 			})
 			if err != nil {
+				b.traces.record(msg.TraceID, "rejected", sub.ClientID, err.Error())
 				b.onDeliverDrop(sub.ClientID, msg.Topic, msg.QoS, err.Error())
 			}
 			return err
@@ -2135,7 +2152,10 @@ func (b *Broker) deliverToSubscriber(sub *topic.Subscription, msg session.Publis
 	}
 	// Synthetic subscriptions without a persistent session use direct delivery.
 	if !sub.Mailbox.SendNoWait(msg) {
+		b.traces.record(msg.TraceID, "dropped", sub.ClientID, "mailbox full")
 		b.onDeliverDrop(sub.ClientID, msg.Topic, msg.QoS, "mailbox full")
+	} else {
+		b.traces.record(msg.TraceID, "mailbox_accepted", sub.ClientID, "")
 	}
 	return nil
 }
@@ -2248,13 +2268,14 @@ func (b *Broker) RouteToLocalSubscribersWithFullProperties(topicName string, pay
 // acceptForward is the destination of a cluster transfer. Do not route it
 // back through the source outbox. An ACK covers both live and offline queues.
 func (b *Broker) acceptForward(pub cluster.Publication, groups map[string]bool) error {
+	pub.TraceID = b.traces.begin(pub, pub.FromNode)
 	onlineErr := b.deliverPublication(pub, groups)
 	var accepted map[string]bool
 	if pub.Progress != nil {
 		accepted = pub.Progress.Accepted
 	}
 	offlineErr := b.offlineMessageMgr.QueueUnaccepted(persistent.QueuedMessage{
-		Topic: pub.Topic, Payload: pub.Payload, QoS: pub.QoS, UserProperties: pub.UserProperties,
+		TraceID: pub.TraceID, Topic: pub.Topic, Payload: pub.Payload, QoS: pub.QoS, UserProperties: pub.UserProperties,
 		ResponseTopic: pub.ResponseTopic, CorrelationData: pub.CorrelationData, ContentType: pub.ContentType,
 	}, &persistent.BasicTopicMatcher{}, accepted)
 	return errors.Join(onlineErr, offlineErr)
@@ -2329,14 +2350,19 @@ func (b *Broker) deliverPublication(pub cluster.Publication, groups map[string]b
 		}
 	}
 
+	if pub.TraceID != "" {
+		b.traces.record(pub.TraceID, "matched", "", strconv.Itoa(len(uniqueSubs)))
+	}
 	var deliveryErr error
 	for _, sub := range uniqueSubs {
 		if progress != nil && progress.Accepted[sub.ClientID] {
+			b.traces.record(pub.TraceID, "duplicate_skipped", sub.ClientID, "")
 			continue
 		}
 		log.Printf("[DEBUG] Delivering to mailbox %p for topic '%s' with QoS %d", sub.Mailbox, topicName, sub.QoS)
 
 		msg := session.Publish{
+			TraceID:         pub.TraceID,
 			Topic:           topicName,
 			Payload:         payload,
 			QoS:             sub.QoS,

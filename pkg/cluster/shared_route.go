@@ -171,6 +171,7 @@ func (m *Manager) forwardToNode(pub Publication, nodeID string, groups []string,
 		FromNode: m.NodeID, ToNode: nodeID, SharedGroups: groups, SelectorEpoch: epoch, GroupsScoped: scoped,
 	}
 	if pub.QoS > 0 {
+		req.MessageId = pub.TraceID
 		return m.enqueueForward(req)
 	}
 	peer, direct := m.forwardPeer(nodeID, "")

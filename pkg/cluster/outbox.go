@@ -163,7 +163,9 @@ func (m *Manager) CloseForwarding() error {
 
 func (m *Manager) enqueueForward(req *pb.PublishForward) error {
 	o := m.outbox
-	req.MessageId = rand.Text()
+	if req.MessageId == "" {
+		req.MessageId = rand.Text()
+	}
 	raw, err := proto.Marshal(req)
 	if err != nil {
 		return err
@@ -192,6 +194,9 @@ func (m *Manager) enqueueForward(req *pb.PublishForward) error {
 		}
 	}
 	dest := req.ToNode
+	if m.OnForward != nil {
+		m.OnForward(req.MessageId, "forward_queued", dest, "")
+	}
 	o.queues[dest] = append(o.queues[dest], record)
 	o.count++
 	o.bytes += len(raw)
@@ -252,11 +257,21 @@ func (m *Manager) startForwarderLocked(dest string) {
 	}()
 }
 
-func (m *Manager) sendRecord(record forwardRecord) error {
+func (m *Manager) sendRecord(record forwardRecord) (result error) {
 	o := m.outbox
 	req := new(pb.PublishForward)
 	if err := proto.Unmarshal(record.raw, req); err != nil {
 		return err
+	}
+	if m.OnForward != nil {
+		dest := req.ToNode
+		defer func() {
+			if result != nil {
+				m.OnForward(req.MessageId, "forward_deferred", dest, result.Error())
+			} else {
+				m.OnForward(req.MessageId, "forward_ack", dest, "")
+			}
+		}()
 	}
 	peer, direct := m.forwardPeer(req.ToNode, "")
 	if peer == nil {

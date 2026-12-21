@@ -32,6 +32,7 @@ import (
 
 // APIServer provides REST API endpoints for broker management
 type APIServer struct {
+	extensions     []func(*http.ServeMux)
 	metricsManager *metrics.MetricsManager
 	broker         BrokerInterface
 
@@ -208,8 +209,14 @@ func (s *APIServer) SetA2AProvider(p A2AProvider) {
 	s.a2aProvider = p
 }
 
+// Mount registers an optional admin feature before the HTTP server starts.
+func (s *APIServer) Mount(fn func(*http.ServeMux)) { s.extensions = append(s.extensions, fn) }
+
 // RegisterRoutes registers all API routes
 func (s *APIServer) RegisterRoutes(mux *http.ServeMux) {
+	for _, register := range s.extensions {
+		register(mux)
+	}
 	// Statistics and metrics endpoints
 	mux.HandleFunc("/api/v5/stats", s.handleStats)
 	mux.HandleFunc("/api/v5/metrics", s.handleMetrics)

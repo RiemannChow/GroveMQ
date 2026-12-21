@@ -79,6 +79,7 @@ type PersistentSession struct {
 
 // InflightMessage represents a message waiting for acknowledgment
 type InflightMessage struct {
+	TraceID         string            `json:"trace_id,omitempty"`
 	PacketID        uint16            `json:"packet_id"`
 	Topic           string            `json:"topic"`
 	Payload         []byte            `json:"payload"`
@@ -99,6 +100,7 @@ type InflightMessage struct {
 
 // QueuedMessage represents an offline message waiting to be delivered
 type QueuedMessage struct {
+	TraceID         string            `json:"trace_id,omitempty"`
 	UserProperties  map[string][]byte `json:"user_properties,omitempty"`
 	ResponseTopic   string            `json:"response_topic,omitempty"`
 	CorrelationData []byte            `json:"correlation_data,omitempty"`
@@ -123,6 +125,7 @@ type WillMessage struct {
 
 // Config defines configuration for persistent session management
 type Config struct {
+	Trace func(id, stage, client, detail string) `json:"-"`
 	// Local node for routing recovered subscriptions. Empty for standalone brokers.
 	NodeID string `json:"-"`
 	// Maximum number of messages to queue for offline clients
@@ -646,7 +649,16 @@ func (sm *SessionManager) enqueueLocked(ps *PersistentSession, msg *QueuedMessag
 		return err
 	}
 	if full {
+		sm.trace(ps.MessageQueue[0].TraceID, "dropped", ps.ClientID, "offline queue overflow")
 		ps.popHead()
+	}
+	if sm.journal != nil && !ps.CleanSession {
+		sm.trace(msg.TraceID, "wal_written", ps.ClientID, "")
+	}
+	if offline {
+		sm.trace(msg.TraceID, "offline_queued", ps.ClientID, "")
+	} else {
+		sm.trace(msg.TraceID, "queued", ps.ClientID, "")
 	}
 	ps.MessageQueue = append(ps.MessageQueue, msg)
 	ps.dirty = true
@@ -749,8 +761,10 @@ func (sm *SessionManager) RemoveInflight(clientID string, packetID uint16, qos b
 	}
 	delete(session.pendingReplay, packetID)
 	if qos == 2 {
+		sm.trace(session.InflightQoS2[packetID].TraceID, "qos2_finished", clientID, "")
 		delete(session.InflightQoS2, packetID)
 	} else {
+		sm.trace(session.InflightQoS1[packetID].TraceID, "puback", clientID, "")
 		delete(session.InflightQoS1, packetID)
 	}
 	session.dirty = true
@@ -790,6 +804,7 @@ func (sm *SessionManager) MarkInflightPubrelSent(clientID string, packetID uint1
 			}
 			msg.RetryCount = 0
 		}
+		sm.trace(msg.TraceID, "pubrec", clientID, "")
 		msg.PubrelSent = true
 		msg.Timestamp = time.Now()
 		session.dirty = true
@@ -1127,6 +1142,7 @@ func (sm *SessionManager) retrySession(ps *PersistentSession, resume bool) int {
 			}
 			continue
 		}
+		sm.trace(msg.TraceID, "redelivered", ps.ClientID, "")
 		ps.mu.Lock()
 		if resume {
 			available--

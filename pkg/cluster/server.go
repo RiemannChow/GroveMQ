@@ -116,6 +116,7 @@ func (s *Server) ForwardPublish(ctx context.Context, req *clusterpb.PublishForwa
 		return peer.ForwardPublish(ctx, req)
 	}
 	pub := Publication{
+		TraceID: req.MessageId, FromNode: req.FromNode,
 		Topic: req.Topic, Payload: req.Payload, QoS: byte(req.Qos), UserProperties: req.UserProperties,
 		ResponseTopic: req.ResponseTopic, CorrelationData: req.CorrelationData, ContentType: req.ContentType,
 	}
