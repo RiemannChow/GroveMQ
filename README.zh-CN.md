@@ -184,6 +184,16 @@ GROVEMQ_DATA_DIR=./data ./bin/grovemq
 
 **全部文档统一存放在 [docs/](docs/) 目录。**
 
+### 消息诊断、Agent 与设备协同
+
+| 功能 | 启用与使用 |
+|---|---|
+| [消息时间线与定向回放](docs/delivery-timeline.md) | 设置 `GROVEMQ_TRACE=metadata`，打开管理端 `/api/v5/traces/view`。回放需选择 `replay` 模式 |
+| [Agent 智能调度](docs/agent-scheduling.md) | 开启 A2A 注册表与网关，用 `auto?skill=diag` 选择在线 Agent |
+| [长任务断点恢复](docs/checkpoint-jobs.md) | 开启注册表并设置 `GROVEMQ_JOBS=1`，由 Worker 领取任务和保存检查点 |
+| [设备影子](docs/device-shadows.md) | 设置 `GROVEMQ_SHADOWS=1`，通过管理端更新期望状态，设备经 MQTT 同步差异 |
+| [云边双向补传](docs/edge-sync.md) | 配置 `GROVEMQ_DATA_DIR` 和 `GROVEMQ_EDGE_LINKS`，为两端指定独立的收发主题前缀 |
+
 ### 📂 常用入口
 
 - **📖 [文档索引](docs/README.md)** —— 完整的文档导航

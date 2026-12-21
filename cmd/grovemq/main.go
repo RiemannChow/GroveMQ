@@ -377,6 +377,16 @@ func main() {
 		adminAPI.Mount(coordinator.RegisterRoutes)
 	}
 
+	if raw := os.Getenv("GROVEMQ_EDGE_LINKS"); raw != "" {
+		links, err := b.ConfigureEdge(raw)
+		if err != nil {
+			log.Fatalf("Cannot initialize edge sync: %v", err)
+		}
+		defer links.Close()
+		adminAPI.Mount(links.RegisterRoutes)
+		links.Start(ctx)
+	}
+
 	// Dashboard Server
 	dashboardConfig := dashboard.DefaultConfig()
 	// Use configured dashboard port, falling back to default if not set

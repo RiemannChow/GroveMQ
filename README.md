@@ -194,6 +194,14 @@ The repository is organized into the following main directories:
 
 **All documentation is organized in the [docs/](docs/) directory.**
 
+### Delivery diagnostics, agents and connected devices
+
+- [Delivery timelines and targeted replay](docs/delivery-timeline.md)
+- [Skill-based A2A scheduling](docs/agent-scheduling.md)
+- [Worker leases and resumable jobs](docs/checkpoint-jobs.md)
+- [Device shadows and MQTT deltas](docs/device-shadows.md)
+- [Bidirectional edge synchronization](docs/edge-sync.md)
+
 ### 📂 Quick Links
 
 - **📖 [Documentation Index](docs/README.md)** - Complete documentation navigation
