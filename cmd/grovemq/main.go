@@ -348,6 +348,7 @@ func main() {
 	// admin reload endpoint.
 	adminAPI.SetReloadHandler(reload)
 	adminAPI.Mount(b.RegisterTraceRoutes)
+	adminAPI.Mount(b.RegisterShadowRoutes)
 
 	// --- Configure the optional A2A over MQTT Registry ---
 	// The Registry observes retained Agent Cards on $a2a/v1/discovery/#,
