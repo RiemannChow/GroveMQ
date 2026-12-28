@@ -3,7 +3,7 @@
 Enable the A2A registry and `GROVEMQ_JOBS=1`. Use a stable broker node ID
 and `GROVEMQ_DATA_DIR` for restart recovery. Send all calls for one queue to
 the same coordinator. This admin API is for trusted worker services. It is
-separate from synchronous gateway calls and uses its own concurrency budget.
+separate from synchronous gateway calls and shares their per-agent GPU and concurrency budget on this broker.
 
 Use `/api/v5/a2a/jobs` as the base URL. Example JSON requests follow.
 

@@ -374,6 +374,7 @@ func main() {
 		if err != nil {
 			log.Fatalf("Cannot restore checkpoint jobs: %v", err)
 		}
+		coordinator.UseScheduler(dispatch)
 		adminAPI.Mount(coordinator.RegisterRoutes)
 	}
 
