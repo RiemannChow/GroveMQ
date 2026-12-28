@@ -81,7 +81,12 @@ func (b *Broker) reportShadow(id, name string, payload []byte, retain bool) erro
 	}
 	p, err := shadow.Decode(payload)
 	if err == nil {
-		_, err = b.shadows.Apply(id, p, true)
+		var state shadow.View
+		state, err = b.shadows.Apply(id, p, true)
+		if err == nil && b.windows != nil {
+			raw, _ := json.Marshal(p.State)
+			b.observeTelemetry(id, raw, &state.Version)
+		}
 	}
 	if errors.Is(err, shadow.ErrConflict) || errors.Is(err, shadow.ErrInvalid) {
 		b.sendShadow(id, err.Error())
