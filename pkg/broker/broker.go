@@ -71,6 +71,7 @@ import (
 // session management, cluster communication, authentication, retained messages,
 // and connector management.
 type Broker struct {
+	archive    *archive
 	tasks      *jobs.Coordinator
 	edge       *edge.Sync
 	shadows    *shadow.Store
@@ -287,6 +288,15 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 		}
 	}
 
+	var historyStore *archive
+	if prefix := os.Getenv("GROVEMQ_HISTORY_PREFIX"); prefix != "" {
+		var err error
+		historyStore, err = openArchive(dataDir, prefix)
+		if err != nil {
+			log.Fatalf("Open message history: %v", err)
+		}
+		closers = append(closers, historyStore.db)
+	}
 	// Create retainer with the (possibly durable + replicating) backend.
 	ret := retainer.New(retainedBackend, retainer.DefaultConfig())
 
@@ -311,6 +321,7 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 	offlineMgr := persistent.NewOfflineMessageManager(sessionMgr)
 
 	b := &Broker{
+		archive:    historyStore,
 		sup:        supervisor.NewOneForOneSupervisor(),
 		sessions:   storage.NewMemStore(),
 		stateStore: sessionStore,
@@ -2109,6 +2120,11 @@ func (b *Broker) acceptPublish(clientID, resolvedTopic string, payload []byte, p
 	// Route the published message to subscribers with request-response properties
 	pub := cluster.Publication{Topic: resolvedTopic, Payload: payload, QoS: publishQoS, UserProperties: userProperties, ResponseTopic: responseTopic, CorrelationData: correlationData, ContentType: contentType}
 	pub.TraceID = b.traces.begin(pub, clientID)
+	if b.archive != nil {
+		if err := b.archive.append(clientID, pub); err != nil {
+			return err
+		}
+	}
 	if err := b.routePublication(pub); err != nil {
 		b.traces.record(pub.TraceID, "route_error", "", err.Error())
 		return err
