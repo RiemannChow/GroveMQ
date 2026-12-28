@@ -20,12 +20,14 @@ import (
 )
 
 type Step struct {
-	ID        string   `json:"id"`
-	Skill     string   `json:"skill"`
-	Needs     []string `json:"needs,omitempty"`
-	When      string   `json:"when,omitempty"`
-	Approval  bool     `json:"approval,omitempty"`
-	OnFailure bool     `json:"onFailure,omitempty"`
+	Placement    string   `json:"placement,omitempty"`
+	MaxLatencyMS int      `json:"maxLatencyMs,omitempty"`
+	ID           string   `json:"id"`
+	Skill        string   `json:"skill"`
+	Needs        []string `json:"needs,omitempty"`
+	When         string   `json:"when,omitempty"`
+	Approval     bool     `json:"approval,omitempty"`
+	OnFailure    bool     `json:"onFailure,omitempty"`
 }
 type Definition struct {
 	ID    string          `json:"id"`
@@ -50,13 +52,17 @@ type Engine struct {
 
 var identifier = regexp.MustCompile("^[a-zA-Z0-9_-]{1,40}$")
 
+func (s Step) demand(d Definition) scheduler.Demand {
+	return scheduler.Demand{Org: d.Org, Unit: d.Unit, Skill: s.Skill, Placement: s.Placement, MaxLatencyMS: s.MaxLatencyMS}
+}
+
 func Validate(d Definition) error {
 	if !identifier.MatchString(d.ID) || d.Org == "" || d.Unit == "" || len(d.Steps) == 0 || len(d.Steps) > 64 || !json.Valid(d.Input) {
 		return jobs.ErrInvalid
 	}
 	nodes := map[string]Step{}
 	for _, s := range d.Steps {
-		if !identifier.MatchString(s.ID) || strings.TrimSpace(s.Skill) == "" || nodes[s.ID].ID != "" || s.OnFailure && len(s.Needs) == 0 {
+		if !identifier.MatchString(s.ID) || !s.demand(d).Valid() || nodes[s.ID].ID != "" || s.OnFailure && len(s.Needs) == 0 {
 			return jobs.ErrInvalid
 		}
 		if _, err := rules.NewSimpleSQLParser().Parse(s.When); err != nil {
@@ -212,7 +218,7 @@ func (e *Engine) advance(r Run) (Run, error) {
 				return Run{}, err
 			}
 			// A deterministic ID closes the crash window between job and run writes.
-			job, err := e.tasks.Submit(jobs.Spec{ID: jobID(r.ID, s.ID), Demand: scheduler.Demand{Org: r.Org, Unit: r.Unit, Skill: s.Skill}, Input: input, RetryMS: 1000})
+			job, err := e.tasks.Submit(jobs.Spec{ID: jobID(r.ID, s.ID), Demand: s.demand(r.Definition), Input: input, RetryMS: 1000})
 			if err != nil {
 				return Run{}, err
 			}

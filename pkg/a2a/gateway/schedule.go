@@ -19,8 +19,8 @@ func (h *Handler) schedule(w http.ResponseWriter, r *http.Request, address strin
 	if len(parts) != 3 || parts[2] != "auto" || !r.URL.Query().Has("skill") {
 		return nil, true
 	}
-	d := scheduler.Demand{Org: parts[0], Unit: parts[1], Skill: r.URL.Query().Get("skill")}
-	for k, dst := range map[string]*int{"gpu": &d.GPU, "maxCost": &d.MaxCost, "priority": &d.Priority} {
+	d := scheduler.Demand{Org: parts[0], Unit: parts[1], Skill: r.URL.Query().Get("skill"), Placement: r.URL.Query().Get("placement")}
+	for k, dst := range map[string]*int{"maxLatencyMs": &d.MaxLatencyMS, "gpu": &d.GPU, "maxCost": &d.MaxCost, "priority": &d.Priority} {
 		if raw := r.URL.Query().Get(k); raw != "" {
 			n, err := strconv.Atoi(raw)
 			if err != nil {
