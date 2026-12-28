@@ -9,6 +9,10 @@ import (
 // Redrive starts a new attempt budget, never a new ownership epoch.
 func (c *Coordinator) fail(j Job, reason string, permanent bool) (Job, error) {
 	j.Failures++
+	if j.RetryMS > 0 {
+		delay := min(time.Hour, time.Duration(j.RetryMS)*time.Millisecond*time.Duration(1<<min(j.Failures-1, 10)))
+		j.Available = c.now().UTC().Add(delay)
+	}
 	j.Reason = reason
 	j.Deadline = nil
 	j.State = "queued"
@@ -62,6 +66,7 @@ func (c *Coordinator) Redrive(id string, epoch uint64) (Job, error) {
 	j.State = "queued"
 	j.Failures = 0
 	j.Redrives++
+	j.Available = c.now().UTC()
 	j.Worker = ""
 	return c.save(j)
 }

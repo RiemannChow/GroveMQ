@@ -38,6 +38,7 @@ import (
 	"time"
 
 	"github.com/mochi-mqtt/server/v2/packets"
+	"github.com/turtacn/grovemq/pkg/a2a/jobs"
 	"github.com/turtacn/grovemq/pkg/acl"
 	"github.com/turtacn/grovemq/pkg/actor"
 	"github.com/turtacn/grovemq/pkg/admin"
@@ -70,6 +71,7 @@ import (
 // session management, cluster communication, authentication, retained messages,
 // and connector management.
 type Broker struct {
+	tasks      *jobs.Coordinator
 	edge       *edge.Sync
 	shadows    *shadow.Store
 	traces     *deliveryHistory

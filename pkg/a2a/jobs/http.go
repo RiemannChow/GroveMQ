@@ -59,6 +59,10 @@ func (c *Coordinator) RegisterRoutes(mux *http.ServeMux) {
 		if !decode(w, r, &spec) {
 			return
 		}
+		if spec.Queue != "" {
+			reply(w, Job{}, ErrInvalid)
+			return
+		}
 		j, err := c.Submit(spec)
 		reply(w, j, err)
 	})
