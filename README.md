@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>The MQTT broker built for unmatched scalability and reliability across AI, IoT, IIoT, and connected vehicles.</strong>
+  <strong>A distributed messaging, task and device collaboration platform for AI agents and IoT.</strong>
 </p>
 
 <p align="center">
@@ -30,11 +30,13 @@
 
 # GroveMQ
 
-GroveMQ is an MQTT broker built for unmatched scalability and reliability across AI, IoT, IIoT, and connected vehicles. Written in Go, it combines a lightweight, actor-based core with durable sessions, retained messages, shared subscriptions, TLS and ACL-based security, Prometheus metrics, and a distributed cluster with gRPC routing and Kubernetes-native discovery.
+GroveMQ combines an MQTT Broker, Agent Runtime, Task Engine and IoT Platform in Go. Devices publish events, rules can start workflows, and workers claim tasks according to skills and available capacity.
 
 ## 🏛️ Architecture
 
-From a single node to a distributed cluster, from message routing to Agent collaboration, module boundaries stay crisp. The Broker core is unaware of Agent semantics: discovery, tasks, identity, streaming, and storage are mounted as independent adapters, disabled by default with zero regression.
+See the [product architecture](https://grovemq.riemann-chow.cn/architecture.html#platform) and [operations guide](docs/operations.md). Cluster routing forwards messages across brokers. Jobs, workflows and shared context use a single writer. Restart recovery requires persistent storage.
+
+[History](docs/history.md) · [MQTT queues](docs/mqtt-queue.md) · [Workflows](docs/workflows.md) · [Agent context](docs/agent-memory.md) · [Placement](docs/placement.md) · [Device streams](docs/device-streams.md)
 
 ![GroveMQ five-layer architecture sketch](assets/images/architecture-layers.png)
 
