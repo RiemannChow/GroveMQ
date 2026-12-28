@@ -3,9 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>GroveMQ — 面向 AI 与 IoT 的 Go 语言 MQTT Broker</title>
-<meta name="description" content="GroveMQ 是一个用 Go 编写、基于 Actor 模型的 MQTT Broker，支持 MQTT 5.0、动态集群、Kubernetes 发现，并提供 broker 中立的 A2A over MQTT 能力，让 Agent 发现与任务交换跑在消息基础设施之上。">
-<link rel="stylesheet" href="assets/style.css?v=20261202">
+<title>GroveMQ — 面向 AI Agent 与物联网的分布式消息、任务及设备协作平台</title>
+<meta name="description" content="GroveMQ 是面向 AI Agent 与物联网的分布式消息、任务及设备协作平台。通过 MQTT Broker、Agent Runtime、Task Engine 和 IoT Platform 协调设备、任务与 Agent。">
+<link rel="stylesheet" href="assets/style.css?v=platform-1">
 <link rel="icon" href="assets/favicon.ico" sizes="any">
 <link rel="icon" type="image/png" href="assets/images/favicon.png?v=20261202">
 </head>
@@ -32,12 +32,12 @@
 <section class="hero">
   <div class="wrap hero-inner">
     <div>
-      <span class="eyebrow">The MQTT broker for AI &amp; IoT</span>
-      <h1>连接设备，<br>也连接 <span class="hl">Agent</span> 的<br>MQTT 底座</h1>
-      <p class="lead">GroveMQ 是一个用 Go 编写、基于 Actor 模型的 MQTT Broker。它把高可靠消息传输与 broker 中立的 A2A over MQTT 契约放在同一套内核里——让海量设备与 AI Agent 通过同一条实时通道协作。</p>
+      <span class="eyebrow">Distributed MQTT · AI Agents · IoT</span>
+      <h1>让 <span class="hl">AI Agent</span><br>与设备协作</h1>
+      <p class="lead">GroveMQ 是面向 AI Agent 与物联网的分布式消息、任务及设备协作平台。通过 MQTT 接收设备事件，按技能分配任务，跟踪每一次交付。</p>
       <div class="hero-actions">
         <a href="get-started.html" class="btn btn-primary">快速开始 →</a>
-        <a href="agent.html" class="btn btn-outline-light">了解 Agent 能力</a>
+        <a href="architecture.html#platform" class="btn btn-outline-light">查看产品架构</a>
       </div>
       <p class="hero-note">Go 1.25+ · Apache 2.0 · MQTT v3.1.1 / v5.0</p>
     </div>
@@ -51,7 +51,7 @@
         <div class="out"><span class="g">✓</span> gRPC cluster on <span class="y">:8081</span></div>
         <div class="out"><span class="g">✓</span> Prometheus metrics <span class="y">:8082/metrics</span></div>
         <div class="out"><span class="g">✓</span> Dashboard <span class="y">:18083</span></div>
-        <div class="out"><span class="c"># 可选：启用 A2A Registry 与网关</span></div>
+        <div class="out"><span class="c"># 下次启动时使用持久化目录</span></div>
         <div class="out"><span class="p">$</span> export GROVEMQ_DATA_DIR=./data</div>
       </div>
     </div>
@@ -64,6 +64,45 @@
     <div class="metric"><b>3</b><span>节点集群一键启动</span></div>
     <div class="metric"><b>4</b><span>开箱即用的监听端口</span></div>
     <div class="metric"><b>A2A</b><span>broker 中立的任务交换契约</span></div>
+  </div>
+</section>
+
+<section class="section product-map" id="platform" aria-labelledby="platform-heading">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Product architecture</span>
+      <h2 id="platform-heading">消息、Agent、任务与设备</h2>
+      <p>设备上报数据，规则触发任务，Agent 领取工作，运维人员在控制台跟踪每一步。</p>
+    </div>
+    <div class="platform-grid">
+      <article class="domain">
+        <div class="domain-top"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 5h18v6H3z M3 15h18v5H3z M6 8h2 M6 17.5h2"/></svg><span>01 / 消息传输</span></div>
+        <h3>MQTT Broker</h3>
+        <p>消息路由 · 集群转发 · 消息持久化 · 历史回放</p>
+      </article>
+      <article class="domain">
+        <div class="domain-top"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16v13H4z M12 7V3 M9 3h6 M8 12v2 M16 12v2 M9 17h6 M1 11v5 M23 11v5"/></svg><span>02 / Agent 协作</span></div>
+        <h3>Agent Runtime</h3>
+        <p>Agent 发现 · 智能调度 · 共享记忆 · 多 Agent 协作</p>
+      </article>
+      <article class="domain">
+        <div class="domain-top"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 3h7v6H2z M15 15h7v6h-7z M2 15h7v6H2z M5.5 9v6 M5.5 12H18.5v3"/></svg><span>03 / 任务执行</span></div>
+        <h3>Task Engine</h3>
+        <p>可靠队列 · DAG 工作流 · 任务恢复 · 死信补偿</p>
+      </article>
+      <article class="domain">
+        <div class="domain-top"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M5 5h14v14H5z M9 9h6v6H9z M9 2v3 M15 2v3 M9 19v3 M15 19v3 M2 9h3 M2 15h3 M19 9h3 M19 15h3"/></svg><span>04 / 设备管理</span></div>
+        <h3>IoT Platform</h3>
+        <p>设备影子 · 设备自治 · 云边协同 · 实时计算</p>
+      </article>
+    </div>
+    <div class="platform-bus" aria-hidden="true"></div>
+    <a href="architecture.html#platform" class="console-bar">
+      <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 3h20v14H2z M8 21h8 M12 17v4 M6 13V9 M11 13V6 M16 13v-2"/></svg>
+      <strong>统一管理控制台</strong>
+      <span>运行状态 · 工作流编排 · 人工审批 · 死信重投</span>
+      <b>查看产品架构 →</b>
+    </a>
   </div>
 </section>
 
@@ -116,31 +155,11 @@
   </div>
 </section>
 
-<section class="section">
-  <div class="wrap">
-    <div class="section-head reveal">
-      <span class="eyebrow">Architecture</span>
-      <h2>增量只加一层，内核保持不变</h2>
-      <p>A2A 作为可选适配层挂载在 Broker 内核之上，Broker 本身不感知 Agent 语义。</p>
-    </div>
-    <div class="stack reveal">
-      <div class="layer"><div><div class="l-num">CALLERS</div><div class="l-title">调用方</div></div><div class="l-desc">A2A SDK · HTTP JSON-RPC · 原生 MQTT 客户端</div></div>
-      <div class="stack-arrow">↓</div>
-      <div class="layer"><div><div class="l-num">01 · ENTRY</div><div class="l-title">接入层</div></div><div class="l-desc">/a2a/v1/{org}/{unit}/{agent} · Dashboard · Admin API</div></div>
-      <div class="stack-arrow">↓</div>
-      <div class="layer accent"><div><div class="l-num">02 · A2A ADAPTER</div><div class="l-title">A2A 适配层（本项目新增）</div></div><div class="l-desc">Registry · Identity Hook · Task Hook · StreamHub · HTTP Gateway · Task Store</div></div>
-      <div class="stack-arrow">↓</div>
-      <div class="layer"><div><div class="l-num">03 · CONTRACT</div><div class="l-title">契约层</div></div><div class="l-desc">$a2a/v1/... 主题族 · MQTT 5 User Properties</div></div>
-      <div class="stack-arrow">↓</div>
-      <div class="layer"><div><div class="l-num">04 · BROKER CORE</div><div class="l-title">GroveMQ 内核</div></div><div class="l-desc">retained · QoS · ACL · LWT · $share · gRPC 集群 · Bolt 持久化</div></div>
-    </div>
-    <div style="text-align:center;margin-top:30px"><a href="architecture.html" class="btn btn-ghost">查看整体架构 →</a></div>
-  </div>
-</section>
+
 
 <section class="cta">
   <div class="wrap">
-    <h2>从一个 Broker 开始，走向 Agent 协作底座</h2>
+    <h2>从第一条 MQTT 消息开始</h2>
     <p>几分钟内跑起单节点，或用脚本拉起三节点集群。所有 A2A 能力都可通过配置按需开启。</p>
     <div class="hero-actions">
       <a href="get-started.html" class="btn btn-primary">阅读接入指南</a>
@@ -151,7 +170,7 @@
 
 <footer class="site-footer">
   <div class="wrap foot-grid">
-    <div class="foot-brand"><a href="index.html" class="brand" style="color:#fff"><img src="assets/images/logo-mark.png?v=20261202" alt="">GroveMQ</a><p>面向 AI、IoT、IIoT 与车联网的 Go 语言 MQTT Broker，提供 broker 中立的 A2A over MQTT 能力。</p></div>
+    <div class="foot-brand"><a href="index.html" class="brand" style="color:#fff"><img src="assets/images/logo-mark.png?v=20261202" alt="">GroveMQ</a><p>面向 AI Agent 与物联网的分布式消息、任务及设备协作平台。</p></div>
     <div><h4>产品</h4><a href="index.html">能力概览</a><a href="architecture.html">整体架构</a><a href="agent.html">Agent 能力</a></div>
     <div><h4>资源</h4><a href="get-started.html">接入指南</a><a href="https://github.com/RiemannChow/GroveMQ/tree/main/docs" target="_blank" rel="noopener">项目文档 ↗</a><a href="https://github.com/RiemannChow/GroveMQ/issues" target="_blank" rel="noopener">Issues ↗</a></div>
     <div><h4>社区</h4><a href="https://github.com/RiemannChow/GroveMQ" target="_blank" rel="noopener">GitHub ↗</a><a href="https://github.com/a2aproject/A2A/discussions/2523" target="_blank" rel="noopener">A2A 提案讨论 ↗</a><a href="https://github.com/RiemannChow/GroveMQ/blob/main/LICENSE" target="_blank" rel="noopener">Apache 2.0 ↗</a></div>

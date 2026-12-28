@@ -3,9 +3,9 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>整体架构 — GroveMQ</title>
-<meta name="description" content="GroveMQ 整体架构：Actor 并发核心、Broker 逻辑、gRPC 集群、Kubernetes 发现、持久化与 A2A 适配层，以及集群拓扑与数据流。">
-<link rel="stylesheet" href="assets/style.css?v=20261202">
+<title>产品与技术架构 — GroveMQ</title>
+<meta name="description" content="GroveMQ 是面向 AI Agent 与物联网的分布式消息、任务及设备协作平台。通过 MQTT Broker、Agent Runtime、Task Engine 和 IoT Platform 协调设备、任务与 Agent。">
+<link rel="stylesheet" href="assets/style.css?v=platform-1">
 <link rel="icon" href="assets/favicon.ico" sizes="any">
 <link rel="icon" type="image/png" href="assets/images/favicon.png?v=20261202">
 </head>
@@ -31,27 +31,76 @@
     <div>
       <div class="crumb"><a href="index.html">首页</a> / 整体架构</div>
       <span class="eyebrow">Architecture</span>
-      <h1>轻量 Actor 内核，<span class="hl">分层可插拔</span></h1>
-      <p class="lead">从单机到分布式集群，从消息路由到 Agent 协作——GroveMQ 用一个清晰的模块边界承载所有能力。</p>
+      <h1>GroveMQ <span class="hl">产品架构</span></h1>
+      <p class="lead">面向 AI Agent 与物联网的分布式消息、任务及设备协作平台。</p>
     </div>
   </div>
 </section>
 
-<section class="section">
+<section class="section product-map" id="platform" aria-labelledby="platform-heading">
+  <div class="wrap">
+    <div class="section-head">
+      <span class="eyebrow">Product architecture</span>
+      <h2 id="platform-heading">四个模块，一个控制台</h2>
+      <p>选择一项能力，查看配置、调用示例和运行边界。</p>
+    </div>
+    <div class="platform-grid">
+      <article class="domain">
+        <div class="domain-top"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M3 5h18v6H3z M3 15h18v5H3z M6 8h2 M6 17.5h2"/></svg><span>01 / 消息传输</span></div>
+        <h3>MQTT Broker</h3>
+        <ul><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/delivery-timeline.md">消息路由<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/adaptive-flow.md">集群转发<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/DELIVERY.md">消息持久化<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/history.md">历史回放<span aria-hidden="true">↗</span></a></li></ul>
+      </article>
+      <article class="domain">
+        <div class="domain-top"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M4 7h16v13H4z M12 7V3 M9 3h6 M8 12v2 M16 12v2 M9 17h6 M1 11v5 M23 11v5"/></svg><span>02 / Agent 协作</span></div>
+        <h3>Agent Runtime</h3>
+        <ul><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/agent-scheduling.md">Agent 发现<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/placement.md">智能调度<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/agent-memory.md">共享记忆<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/workflows.md">多 Agent 协作<span aria-hidden="true">↗</span></a></li></ul>
+      </article>
+      <article class="domain">
+        <div class="domain-top"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 3h7v6H2z M15 15h7v6h-7z M2 15h7v6H2z M5.5 9v6 M5.5 12H18.5v3"/></svg><span>03 / 任务执行</span></div>
+        <h3>Task Engine</h3>
+        <ul><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/mqtt-queue.md">可靠队列<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/workflows.md">DAG 工作流<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/checkpoint-jobs.md">任务恢复<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/checkpoint-jobs.md">死信补偿<span aria-hidden="true">↗</span></a></li></ul>
+      </article>
+      <article class="domain">
+        <div class="domain-top"><svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M5 5h14v14H5z M9 9h6v6H9z M9 2v3 M15 2v3 M9 19v3 M15 19v3 M2 9h3 M2 15h3 M19 9h3 M19 15h3"/></svg><span>04 / 设备管理</span></div>
+        <h3>IoT Platform</h3>
+        <ul><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/device-shadows.md">设备影子<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/device-streams.md">设备自治<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/edge-sync.md">云边协同<span aria-hidden="true">↗</span></a></li><li><a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/device-streams.md">实时计算<span aria-hidden="true">↗</span></a></li></ul>
+      </article>
+    </div>
+    <div class="platform-bus" aria-hidden="true"></div>
+    <a href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/operations.md" class="console-bar">
+      <svg viewBox="0 0 24 24" width="26" height="26" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round" stroke-linecap="round" aria-hidden="true"><path d="M2 3h20v14H2z M8 21h8 M12 17v4 M6 13V9 M11 13V6 M16 13v-2"/></svg>
+      <strong>统一管理控制台</strong>
+      <span>运行状态 · 工作流编排 · 人工审批 · 死信重投</span>
+      <b>控制台指南 ↗</b>
+    </a>
+    <div class="scenario">
+      <h3>现场示例 · 温度异常怎么处理？</h3>
+      <ol>
+        <li><b>设备上报</b>传感器将温度发送到 <code>line/7</code>。</li>
+        <li><b>窗口计算</b>最近 30 秒至少 3 个样本，均值达到 80 °C 时生成告警。</li>
+        <li><b>协作诊断</b>规则按事件 ID 创建工作流。日志分析和图像识别可并行执行。</li>
+        <li><b>人工审批</b>负责人确认后，执行 Agent 才领取需要审批的步骤。</li>
+      </ol>
+      <p>示例需配置窗口、规则、工作流和对应的 Agent。任务和共享记忆使用单写节点，历史与窗口按节点记录。集群转发消息时不会复制任务状态。</p>
+    </div>
+  </div>
+</section>
+
+<section class="section soft" id="layers">
   <div class="wrap">
     <div class="section-head reveal">
       <span class="eyebrow">Layered design</span>
-      <h2>五层架构，A2A 是可选适配层</h2>
-      <p>底层 Broker 不感知 Agent 语义；A2A 发现、任务、身份、流式与存储都作为独立适配组件挂载。</p>
+      <h2>从调用方到 Broker 内核</h2>
+      <p>MQTT 客户端可直接使用 Broker。按部署需要启用 A2A、队列、工作流与设备扩展。</p>
     </div>
     <div class="stack reveal">
       <div class="layer"><div><div class="l-num">CALLERS</div><div class="l-title">调用方</div></div><div class="l-desc">A2A SDK · HTTP JSON-RPC · raw MQTT · mosquitto / MQTTX</div></div>
       <div class="stack-arrow">↓</div>
       <div class="layer"><div><div class="l-num">01 · ENTRY</div><div class="l-title">接入与网关层</div></div><div class="l-desc">MQTT :1883 · WebSocket（可选）· Dashboard / Admin API :18083 · HTTP A2A 网关</div></div>
       <div class="stack-arrow">↓</div>
-      <div class="layer accent"><div><div class="l-num">02 · A2A ADAPTER</div><div class="l-title">A2A 适配层（可选）</div></div><div class="l-desc">Registry 索引 · 身份绑定 Hook · Task Hook · StreamHub · Task Store · PushStore · 兼容层</div></div>
+      <div class="layer accent"><div><div class="l-num">02 · SERVICES</div><div class="l-title">可选服务层</div></div><div class="l-desc">A2A 注册与调度 · 任务租约 · 工作流 · 共享记忆 · 影子与流计算</div></div>
       <div class="stack-arrow">↓</div>
-      <div class="layer"><div><div class="l-num">03 · CONTRACT</div><div class="l-title">契约层</div></div><div class="l-desc">$a2a/v1/... 主题族 · MQTT 5 Response Topic / Correlation Data / User Properties</div></div>
+      <div class="layer"><div><div class="l-num">03 · CONTRACT</div><div class="l-title">契约层</div></div><div class="l-desc">$a2a/v1/… · $grove/queue/… · $grove/shadow/… · MQTT 5 请求与响应</div></div>
       <div class="stack-arrow">↓</div>
       <div class="layer"><div><div class="l-num">04 · BROKER CORE</div><div class="l-title">Broker 内核</div></div><div class="l-desc">会话 Actor · 主题路由 · retained · QoS · ACL · LWT · $share · gRPC 集群 · Bolt 持久化</div></div>
     </div>
@@ -69,6 +118,9 @@
       <table>
         <thead><tr><th>包</th><th>职责</th></tr></thead>
         <tbody>
+          <tr><td><code>pkg/a2a/scheduler</code> · <code>memory</code></td><td>并发与 GPU 配额、云边选址、版本化上下文</td></tr>
+          <tr><td><code>pkg/a2a/jobs</code> · <code>workflow</code></td><td>任务租约、重试、死信、依赖与审批</td></tr>
+          <tr><td><code>pkg/shadow</code> · <code>pkg/edge</code></td><td>设备状态与跨站点同步队列</td></tr>
           <tr><td><code>pkg/actor</code></td><td><span class="desc">轻量、受 OTP 启发的 Actor 并发模型</span></td></tr>
           <tr><td><code>pkg/broker</code></td><td><span class="desc">Broker 核心：连接处理与消息流编排</span></td></tr>
           <tr><td><code>pkg/cluster</code></td><td><span class="desc">gRPC 服务端 / 客户端、集群状态管理器</span></td></tr>
@@ -146,7 +198,7 @@
 
 <footer class="site-footer">
   <div class="wrap foot-grid">
-    <div class="foot-brand"><a href="index.html" class="brand" style="color:#fff"><img src="assets/images/logo-mark.png?v=20261202" alt="">GroveMQ</a><p>面向 AI、IoT、IIoT 与车联网的 Go 语言 MQTT Broker。</p></div>
+    <div class="foot-brand"><a href="index.html" class="brand" style="color:#fff"><img src="assets/images/logo-mark.png?v=20261202" alt="">GroveMQ</a><p>面向 AI Agent 与物联网的分布式消息、任务及设备协作平台。</p></div>
     <div><h4>产品</h4><a href="index.html">能力概览</a><a href="architecture.html">整体架构</a><a href="agent.html">Agent 能力</a></div>
     <div><h4>资源</h4><a href="get-started.html">接入指南</a><a href="https://github.com/RiemannChow/GroveMQ/tree/main/docs" target="_blank" rel="noopener">项目文档 ↗</a></div>
     <div><h4>社区</h4><a href="https://github.com/RiemannChow/GroveMQ" target="_blank" rel="noopener">GitHub ↗</a><a href="https://github.com/a2aproject/A2A/discussions/2523" target="_blank" rel="noopener">A2A 提案 ↗</a></div>

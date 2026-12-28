@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>面向 AI、IoT、工业物联网与车联网场景打造，具备卓越扩展性与可靠性的 MQTT Broker。</strong>
+  <strong>面向 AI Agent 与物联网的分布式消息、任务及设备协作平台。</strong>
 </p>
 
 <p align="center">
@@ -30,11 +30,13 @@
 
 # GroveMQ
 
-GroveMQ 是一款面向 AI、IoT、工业物联网（IIoT）与车联网场景打造的 MQTT Broker，以卓越的扩展性与可靠性为核心目标。项目使用 Go 编写，将轻量级 Actor 内核与持久会话、保留消息、共享订阅、TLS 与 ACL 安全机制、Prometheus 指标，以及基于 gRPC 路由和 Kubernetes 原生服务发现的分布式集群能力结合在一起。
+GroveMQ 使用 Go 实现 MQTT Broker、Agent Runtime、Task Engine 和 IoT Platform。设备通过 MQTT 上报事件，规则可以创建工作流，Agent 按技能和资源配额执行任务。
 
 ## 🏛️ 整体架构
 
-从单机到分布式集群、从消息路由到 Agent 协作，模块边界保持清晰。底层 Broker 不感知 Agent 语义；A2A 发现、任务、身份、流式与存储都作为独立适配组件挂载，默认关闭、零回归。
+查看[产品架构](https://grovemq.riemann-chow.cn/architecture.html#platform)和[协作控制台指南](docs/operations.md)。消息集群支持跨节点转发。工作流、任务与共享上下文使用单写节点，重启恢复需要持久化目录。
+
+[历史回放](docs/history.md) · [MQTT 队列](docs/mqtt-queue.md) · [工作流](docs/workflows.md) · [共享记忆](docs/agent-memory.md) · [云边调度](docs/placement.md) · [设备流计算](docs/device-streams.md)
 
 ![GroveMQ 五层架构草图](assets/images/architecture-layers.png)
 

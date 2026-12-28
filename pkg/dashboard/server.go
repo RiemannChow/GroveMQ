@@ -172,6 +172,13 @@ func (s *Server) setupRoutes() {
 	s.mux.HandleFunc("/rules", s.authMiddleware(s.handleRules))
 	s.mux.HandleFunc("/integration", s.authMiddleware(s.handleIntegration))
 	s.mux.HandleFunc("/a2a-agents", s.authMiddleware(s.handleA2AAgents))
+	s.mux.HandleFunc("/operations", s.authMiddleware(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		s.renderTemplate(w, "operations.html", nil)
+	}))
 
 	// Authentication
 	s.mux.HandleFunc("/login", s.handleLogin)

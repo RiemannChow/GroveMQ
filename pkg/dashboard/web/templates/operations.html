@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>协作控制台 · GroveMQ</title>
+  <link rel="stylesheet" href="/static/css/operations.css">
+  <script defer src="/static/js/operations.js"></script>
+</head>
+<body>
+<header><nav>
+  <a href="/dashboard" class="brand"><img src="/static/images/logo-mark.png" alt="">GroveMQ</a>
+  <a href="/dashboard">总览</a><a href="/operations" aria-current="page">协作控制台</a>
+  <a href="/a2a-agents">Agent 发现</a><a href="/rules">规则</a><a href="/monitoring">监控</a>
+</nav></header>
+<main>
+  <div class="row"><div><small>GROVEMQ / OPERATIONS</small><h1>协作控制台</h1></div><button id="refresh">刷新节点状态</button></div>
+  <div class="metrics">
+    <button data-path="a2a/scheduler">Agent 调度<strong>读取中</strong></button>
+    <button data-path="workflows">工作流<strong>读取中</strong></button>
+    <button data-path="a2a/dead-letters">死信队列<strong>读取中</strong></button>
+    <button data-path="edge">云边链路<strong>读取中</strong></button>
+    <button data-path="streams">流计算<strong>读取中</strong></button>
+  </div>
+  <p id="notice" role="status" aria-live="polite">选择上方指标查看明细。数据来自当前节点。</p>
+  <section id="detail" hidden>
+    <div class="row"><h2 id="detailTitle">详情</h2><button id="close">收起</button></div>
+    <div id="records"></div>
+  </section>
+  <section>
+    <div class="row">
+      <h2>工作流</h2>
+      <div class="row"><select id="runs" aria-label="选择已提交的工作流"><option value="">新建草稿</option></select><button id="reload">查看最新状态</button></div>
+    </div>
+    <div id="runView" hidden>
+      <h3 id="runSummary"></h3><div class="canvas" id="liveGraph"></div>
+      <details><summary>查看输入与步骤定义</summary><pre id="runJson"></pre></details>
+    </div>
+    <div id="draft">
+      <form id="submitFlow">
+        <div class="fields">
+          <label>运行 ID<input id="run" required pattern="[a-zA-Z0-9_\-]{1,40}" placeholder="case17"></label>
+          <label>组织<input id="org" required placeholder="acme"></label>
+          <label>单元<input id="unit" required placeholder="plant"></label>
+          <label>初始输入 · JSON<textarea id="payload" rows="1" required>{}</textarea></label>
+        </div>
+      </form>
+      <div class="row"><h3>步骤依赖</h3><button id="example">载入诊断示例</button></div>
+      <div class="canvas" id="preview"></div>
+      <form id="addStep">
+        <div class="fields">
+          <label>步骤 ID<input id="step" required pattern="[a-zA-Z0-9_\-]{1,40}" placeholder="inspect"></label>
+          <label>技能<input id="skill" required placeholder="diagnose"></label>
+          <label>站点<select id="placement">
+            <option value="auto">自动调度</option><option value="prefer-edge">边缘优先</option><option value="prefer-cloud">云端优先</option>
+            <option value="edge">仅边缘</option><option value="cloud">仅云端</option>
+          </select></label>
+          <label>执行条件（可选）<input id="condition" placeholder="payload.temp > 80"></label>
+        </div>
+        <fieldset><legend>选择前置步骤，留空表示独立起点</legend><div class="choices" id="dependencies"></div></fieldset>
+        <div class="row">
+          <div class="choices"><label><input type="checkbox" id="approval">需人工审批</label><label><input type="checkbox" id="failure">依赖失败时执行</label></div>
+          <button>＋ 添加步骤</button>
+        </div>
+      </form>
+      <div class="row footer"><span>提交后，满足条件的步骤会进入真实任务队列。</span><button class="primary" form="submitFlow">提交工作流</button></div>
+    </div>
+  </section>
+  <section>
+    <h2>按标识查询</h2>
+    <form class="lookup" id="lookup">
+      <select id="kind" aria-label="查询类型"><option value="flow">投递窗口</option><option value="shadows">设备影子</option><option value="a2a/jobs">任务</option><option value="schedules">定时消息</option><option value="traces">投递轨迹</option></select>
+      <input id="key" placeholder="客户端、设备、任务或轨迹 ID" aria-label="资源 ID" required><button>查询</button>
+    </form>
+    <pre id="result" hidden></pre>
+  </section>
+</main>
+</body>
+</html>
