@@ -72,6 +72,7 @@ import (
 // and connector management.
 type Broker struct {
 	archive    *archive
+	windows    *windowEngine
 	tasks      *jobs.Coordinator
 	edge       *edge.Sync
 	shadows    *shadow.Store
@@ -392,6 +393,14 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 
 	if os.Getenv("GROVEMQ_SHADOWS") == "1" {
 		b.shadows = shadow.New(sessionStore)
+	}
+
+	if raw := os.Getenv("GROVEMQ_WINDOWS"); raw != "" {
+		windows, err := newWindows(raw, b.shadows != nil)
+		if err != nil {
+			log.Fatalf("GROVEMQ_WINDOWS: %v", err)
+		}
+		b.windows = windows
 	}
 
 	// Setup republish callback for rule engine
@@ -2136,10 +2145,14 @@ func (b *Broker) acceptPublish(clientID, resolvedTopic string, payload []byte, p
 
 	// Queue message for offline subscribers
 	matcher := &persistent.BasicTopicMatcher{}
-	return b.offlineMessageMgr.QueuePublicationForOfflineClients(persistent.QueuedMessage{
+	err := b.offlineMessageMgr.QueuePublicationForOfflineClients(persistent.QueuedMessage{
 		TraceID: pub.TraceID, Topic: resolvedTopic, Payload: payload, QoS: publishQoS, Retain: retain,
 		UserProperties: userProperties, ResponseTopic: responseTopic, CorrelationData: correlationData, ContentType: contentType,
 	}, matcher)
+	if err == nil && b.windows != nil {
+		b.observeTelemetry(resolvedTopic, payload, nil)
+	}
+	return err
 }
 
 // publishAckProperties converts hook-provided user properties into MQTT v5
