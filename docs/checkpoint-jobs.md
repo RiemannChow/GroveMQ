@@ -32,3 +32,15 @@ Use `/api/v5/a2a/jobs` as the base URL. Example JSON requests follow.
 Jobs remain available for inspection. The index includes completed jobs in
 memory. This first version is for bounded workloads on a single coordinator,
 without distributed leader election. Each request is limited to 1 MiB.
+
+## Failure and recovery
+
+POST `/api/v5/a2a/jobs/{id}/nack` with `{"worker":"acme/plant/a","epoch":1,"reason":"upstream timeout"}`.
+Set `permanent` to true to quarantine immediately. NACKs and expired leases
+consume the job's `maxAttempts` budget (default 5). Expiry is evaluated on
+claim or dead-letter inspection. Voluntary release does not count as failure.
+
+GET `/api/v5/a2a/dead-letters` lists failed records. POST
+`/api/v5/a2a/dead-letters/{id}/redrive` with the observed `{"epoch":1}`
+after fixing the cause. Input and checkpoint survive. A stale redrive returns
+409. Configure a persistent data directory for restart recovery.

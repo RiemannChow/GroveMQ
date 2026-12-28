@@ -18,12 +18,17 @@ import (
 )
 
 type Spec struct {
-	ID     string           `json:"id"`
-	Demand scheduler.Demand `json:"demand"`
-	Input  json.RawMessage  `json:"input"`
+	MaxAttempts int              `json:"maxAttempts,omitempty"`
+	ID          string           `json:"id"`
+	Demand      scheduler.Demand `json:"demand"`
+	Input       json.RawMessage  `json:"input"`
 }
 
 type Job struct {
+	Failures int       `json:"failures,omitempty"`
+	Redrives int       `json:"redrives,omitempty"`
+	Reason   string    `json:"reason,omitempty"`
+	FailedAt time.Time `json:"failedAt,omitempty"`
 	Spec
 	Created    time.Time       `json:"created"`
 	State      string          `json:"state"`
@@ -36,10 +41,12 @@ type Job struct {
 }
 
 type Update struct {
-	Worker   string          `json:"worker"`
-	Epoch    uint64          `json:"epoch"`
-	Revision uint64          `json:"revision"`
-	Data     json.RawMessage `json:"data,omitempty"`
+	Reason    string          `json:"reason,omitempty"`
+	Permanent bool            `json:"permanent,omitempty"`
+	Worker    string          `json:"worker"`
+	Epoch     uint64          `json:"epoch"`
+	Revision  uint64          `json:"revision"`
+	Data      json.RawMessage `json:"data,omitempty"`
 }
 type Directory interface {
 	Get(string) (*registry.Entry, bool)
@@ -78,7 +85,7 @@ func New(store storage.Store, node string, dir Directory, lease time.Duration) (
 			return nil
 		}
 		var j Job
-		if json.Unmarshal(raw, &j) != nil || key != c.prefix+j.ID || !validID.MatchString(j.ID) || !j.Demand.Valid() || (j.State == "running" && j.Deadline == nil) || (j.State != "queued" && j.State != "running" && j.State != "completed") {
+		if json.Unmarshal(raw, &j) != nil || key != c.prefix+j.ID || !validID.MatchString(j.ID) || !j.Demand.Valid() || (j.State == "running" && j.Deadline == nil) || (j.State != "queued" && j.State != "running" && j.State != "completed" && j.State != "dead") {
 			return fmt.Errorf("invalid job record %q", key)
 		}
 		c.jobs[j.ID] = j
@@ -152,13 +159,13 @@ func (c *Coordinator) save(j Job) (Job, error) {
 }
 
 func (c *Coordinator) Submit(spec Spec) (Job, error) {
-	if !validID.MatchString(spec.ID) || !spec.Demand.Valid() || !json.Valid(spec.Input) {
+	if spec.MaxAttempts < 0 || spec.MaxAttempts > 1000 || !validID.MatchString(spec.ID) || !spec.Demand.Valid() || !json.Valid(spec.Input) {
 		return Job{}, ErrInvalid
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if old, ok := c.jobs[spec.ID]; ok {
-		if old.Demand == spec.Demand && same(old.Input, spec.Input) {
+		if old.MaxAttempts == spec.MaxAttempts && old.Demand == spec.Demand && same(old.Input, spec.Input) {
 			return old.clone(), nil
 		}
 		return Job{}, ErrConflict
@@ -198,6 +205,9 @@ func (c *Coordinator) Claim(worker string) (Job, bool, error) {
 		return Job{}, false, ErrInvalid
 	}
 	now := c.now().UTC()
+	if err := c.expire(now); err != nil {
+		return Job{}, false, err
+	}
 	active, gpu := 0, 0
 	for _, j := range c.jobs {
 		if j.Worker == worker && j.active(now) {
@@ -211,7 +221,7 @@ func (c *Coordinator) Claim(worker string) (Job, bool, error) {
 	}
 	var best Job
 	for _, j := range c.jobs {
-		if j.State == "completed" || j.active(now) {
+		if j.State != "queued" {
 			continue
 		}
 		offer, eligible := scheduler.Match(*agent, j.Demand)
@@ -256,6 +266,11 @@ func (c *Coordinator) Update(id, action string, u Update) (Job, error) {
 	}
 	deadline := now.Add(c.lease)
 	switch action {
+	case "nack":
+		if len(u.Reason) > 1024 {
+			return Job{}, ErrInvalid
+		}
+		return c.fail(j, u.Reason, u.Permanent)
 	case "heartbeat":
 		j.Deadline = &deadline
 	case "checkpoint":
