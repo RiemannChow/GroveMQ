@@ -36,6 +36,7 @@ type Offer struct {
 }
 
 type Stats struct {
+	Jobs     int     `json:"jobs"`
 	Active   int     `json:"active"`
 	GPUInUse int     `json:"gpuInUse"`
 	Calls    int64   `json:"calls"`
@@ -44,10 +45,12 @@ type Stats struct {
 }
 
 type Scheduler struct {
-	dir   Directory
-	mu    sync.Mutex
-	stats map[string]Stats
-	queue []*waiter
+	leases map[string]Lease
+	timers map[string]*time.Timer
+	dir    Directory
+	mu     sync.Mutex
+	stats  map[string]Stats
+	queue  []*waiter
 }
 type waiter struct {
 	d           Demand
@@ -105,7 +108,7 @@ func (s *Scheduler) reserve(entries []registry.Entry, d Demand) (*Reservation, b
 			continue
 		}
 		eligible = true
-		st := s.stats[e.Address]
+		st := s.usage(e.Address)
 		if st.Active >= o.Capacity || o.GPU-st.GPUInUse < d.GPU {
 			continue
 		}
@@ -211,7 +214,7 @@ func (r *Reservation) release(success, measure bool) {
 func (s *Scheduler) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v5/a2a/scheduler", func(w http.ResponseWriter, r *http.Request) {
 		s.mu.Lock()
-		data, _ := json.Marshal(map[string]any{"agents": s.stats, "waiting": len(s.queue)})
+		data, _ := json.Marshal(map[string]any{"agents": s.snapshot(), "waiting": len(s.queue)})
 		s.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write(data)

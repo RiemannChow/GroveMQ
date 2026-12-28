@@ -45,13 +45,14 @@ type Directory interface {
 	Get(string) (*registry.Entry, bool)
 }
 type Coordinator struct {
-	mu     sync.Mutex
-	dir    Directory
-	store  storage.Store
-	prefix string
-	jobs   map[string]Job
-	now    func() time.Time
-	lease  time.Duration
+	dispatch *scheduler.Scheduler
+	mu       sync.Mutex
+	dir      Directory
+	store    storage.Store
+	prefix   string
+	jobs     map[string]Job
+	now      func() time.Time
+	lease    time.Duration
 }
 
 var (
@@ -100,13 +101,50 @@ func (j Job) clone() Job {
 	return j
 }
 
+func (j Job) allocation() scheduler.Lease {
+	if j.State != "running" || j.Deadline == nil {
+		return scheduler.Lease{}
+	}
+	return scheduler.Lease{Address: j.Worker, GPU: j.Demand.GPU, Until: *j.Deadline}
+}
+
+// UseScheduler restores live job reservations before serving gateway requests.
+func (c *Coordinator) UseScheduler(s *scheduler.Scheduler) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.dispatch = s
+	for id, j := range c.jobs {
+		if j.active(c.now()) {
+			_ = s.CommitLease(c.prefix+id, j.allocation(), nil, func() error { return nil })
+		}
+	}
+}
+
 // A failed write must never publish a new lease or a successful completion.
 func (c *Coordinator) save(j Job) (Job, error) {
 	raw, err := json.Marshal(j)
 	if err != nil {
 		return Job{}, err
 	}
-	if err = c.store.Set(c.prefix+j.ID, raw); err != nil {
+	write := func() error { return c.store.Set(c.prefix+j.ID, raw) }
+	if c.dispatch != nil && (j.State == "running" || c.jobs[j.ID].State == "running") {
+		var limit *scheduler.Offer
+		if j.State == "running" && j.Epoch != c.jobs[j.ID].Epoch {
+			agent, ok := c.dir.Get(j.Worker)
+			if !ok || agent == nil {
+				return Job{}, scheduler.ErrUnavailable
+			}
+			o, ok := scheduler.Match(*agent, j.Demand)
+			if !ok {
+				return Job{}, scheduler.ErrUnavailable
+			}
+			limit = &o
+		}
+		err = c.dispatch.CommitLease(c.prefix+j.ID, j.allocation(), limit, write)
+	} else {
+		err = write()
+	}
+	if err != nil {
 		return Job{}, err
 	}
 	c.jobs[j.ID] = j.clone()
@@ -167,6 +205,10 @@ func (c *Coordinator) Claim(worker string) (Job, bool, error) {
 			gpu += j.Demand.GPU
 		}
 	}
+	if c.dispatch != nil {
+		st := c.dispatch.Usage(worker)
+		active, gpu = st.Active, st.GPUInUse
+	}
 	var best Job
 	for _, j := range c.jobs {
 		if j.State == "completed" || j.active(now) {
@@ -189,6 +231,9 @@ func (c *Coordinator) Claim(worker string) (Job, bool, error) {
 	best.Epoch++
 	best.Deadline = &deadline
 	saved, err := c.save(best)
+	if errors.Is(err, scheduler.ErrUnavailable) {
+		return Job{}, false, nil
+	}
 	return saved, err == nil, err
 }
 

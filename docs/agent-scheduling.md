@@ -32,3 +32,8 @@ Check `GET /api/v5/a2a/scheduler` on the dashboard for waiting requests,
 active calls, failures and average latency. These measurements reset on
 restart. They measure gateway calls, including calls that return a submitted
 task before the underlying work finishes.
+
+The scheduler counts open job leases together with gateway RPCs for the
+same agent on one broker. Active and GPU totals include both paths. The jobs
+field counts active leases. Restoring the coordinator rebuilds these reservations.
+RPC completion statistics exclude worker leases.
