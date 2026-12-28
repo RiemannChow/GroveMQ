@@ -387,6 +387,7 @@ func main() {
 			if err != nil {
 				log.Fatalf("Cannot restore workflows: %v", err)
 			}
+			ruleEngine.RegisterAction(workflow.Action, flows)
 			adminAPI.Mount(flows.RegisterRoutes)
 			stopFlows := flows.Start(ctx)
 			defer stopFlows()
