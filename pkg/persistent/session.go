@@ -70,6 +70,7 @@ type PersistentSession struct {
 	// These belong to the current network connection, never to a checkpoint.
 	redeliveryMu   sync.Mutex
 	receiveMaximum uint16
+	flow           feedback
 	pendingReplay  map[uint16]bool
 
 	// dirty indicates the session has unsaved changes (offline queue, inflight,
@@ -125,7 +126,8 @@ type WillMessage struct {
 
 // Config defines configuration for persistent session management
 type Config struct {
-	Trace func(id, stage, client, detail string) `json:"-"`
+	Adaptive bool                                   `json:"adaptive"`
+	Trace    func(id, stage, client, detail string) `json:"-"`
 	// Local node for routing recovered subscriptions. Empty for standalone brokers.
 	NodeID string `json:"-"`
 	// Maximum number of messages to queue for offline clients
@@ -373,6 +375,7 @@ func (sm *SessionManager) OpenSessionWithLimit(clientID string, cleanStart bool,
 			ps.Connected = true
 			ps.OwnerNode = sm.config.NodeID
 			ps.receiveMaximum = receiveMaximum
+			ps.flow = feedback{}
 			ps.pendingReplay = make(map[uint16]bool, len(ps.InflightQoS1)+len(ps.InflightQoS2))
 			ps.LastActivity = now
 			// Leave time for the new mailbox to attach and replay outstanding
@@ -758,6 +761,15 @@ func (sm *SessionManager) RemoveInflight(clientID string, packetID uint16, qos b
 	}
 	if err := sm.appendChange(session, sessionChange{Op: "ack", ID: packetID, QoS: qos}); err != nil {
 		return err
+	}
+	if sm.config.Adaptive && !session.pendingReplay[packetID] {
+		m := session.InflightQoS1[packetID]
+		if qos == 2 {
+			m = session.InflightQoS2[packetID]
+		}
+		if m.RetryCount == 0 {
+			sm.ackLocked(session, m.Timestamp, time.Now())
+		}
 	}
 	delete(session.pendingReplay, packetID)
 	if qos == 2 {
@@ -1151,6 +1163,7 @@ func (sm *SessionManager) retrySession(ps *PersistentSession, resume bool) int {
 		// A concurrent PUBREC may already have advanced this transaction.
 		if current.Timestamp == msg.Timestamp && current.PubrelSent == msg.PubrelSent {
 			if !resume {
+				sm.slowLocked(ps, now)
 				current.RetryCount++
 			}
 			current.Timestamp = now
