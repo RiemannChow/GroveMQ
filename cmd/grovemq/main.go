@@ -36,6 +36,7 @@ import (
 
 	"github.com/turtacn/grovemq/pkg/a2a/gateway"
 	"github.com/turtacn/grovemq/pkg/a2a/jobs"
+	"github.com/turtacn/grovemq/pkg/a2a/memory"
 	"github.com/turtacn/grovemq/pkg/a2a/registry"
 	"github.com/turtacn/grovemq/pkg/a2a/scheduler"
 	"github.com/turtacn/grovemq/pkg/a2a/schema"
@@ -351,6 +352,9 @@ func main() {
 	adminAPI.Mount(b.RegisterTraceRoutes)
 	adminAPI.Mount(b.RegisterHistory)
 	adminAPI.Mount(b.RegisterShadowRoutes)
+	if os.Getenv("GROVEMQ_CONTEXT") == "1" {
+		adminAPI.Mount(memory.New(b.GetStateStore(), nodeID).RegisterRoutes)
+	}
 
 	// --- Configure the optional A2A over MQTT Registry ---
 	// The Registry observes retained Agent Cards on $a2a/v1/discovery/#,
