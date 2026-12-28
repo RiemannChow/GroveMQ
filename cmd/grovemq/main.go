@@ -40,6 +40,7 @@ import (
 	"github.com/turtacn/grovemq/pkg/a2a/scheduler"
 	"github.com/turtacn/grovemq/pkg/a2a/schema"
 	"github.com/turtacn/grovemq/pkg/a2a/task"
+	"github.com/turtacn/grovemq/pkg/a2a/workflow"
 	"github.com/turtacn/grovemq/pkg/admin"
 	"github.com/turtacn/grovemq/pkg/balancer"
 	"github.com/turtacn/grovemq/pkg/broker"
@@ -382,6 +383,13 @@ func main() {
 		}
 		if jobsEnabled {
 			coordinator.UseScheduler(dispatch)
+			flows, err := workflow.New(b.GetStateStore(), nodeID, coordinator)
+			if err != nil {
+				log.Fatalf("Cannot restore workflows: %v", err)
+			}
+			adminAPI.Mount(flows.RegisterRoutes)
+			stopFlows := flows.Start(ctx)
+			defer stopFlows()
 		}
 		stopTasks := b.StartTasks(ctx, coordinator)
 		defer stopTasks()
