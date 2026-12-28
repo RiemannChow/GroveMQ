@@ -179,34 +179,38 @@ func (b *Broker) RegisterTraceRoutes(mux *http.ServeMux) {
 			http.NotFound(w, r)
 			return
 		}
-		id := r.URL.Query().Get("client")
-		if id == "" || !t.Replayable {
-			http.Error(w, "specify client and a replayable publication", 409)
-			return
-		}
-		// Require a currently matching ordinary subscription. Never re-run the
-		// rule engine, mutate retained state, or move a shared group cursor.
-		var target *topic.Subscription
-		for _, s := range b.topics.GetSubscribersForGroups(t.Topic, nil) {
-			if s.ClientID == id && (target == nil || s.QoS > target.QoS) {
-				target = s
-			}
-		}
-		if target == nil {
-			http.Error(w, "client has no live ordinary subscription", 409)
-			return
-		}
-		p := *t.publication
-		p.TraceID = ""
-		next := h.begin(p, "")
-		h.record(next, "replay", id, t.ID)
-		err := b.deliverToSubscriber(target, session.Publish{TraceID: next, Topic: p.Topic, Payload: p.Payload, QoS: min(p.QoS, target.QoS), ContentType: p.ContentType, UserProperties: p.UserProperties, ResponseTopic: p.ResponseTopic, CorrelationData: p.CorrelationData})
-		if err != nil {
-			http.Error(w, err.Error(), 503)
-			return
-		}
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusAccepted)
-		_ = json.NewEncoder(w).Encode(map[string]string{"id": next})
+		b.replayTo(w, r, t)
 	})
+}
+func (b *Broker) replayTo(w http.ResponseWriter, r *http.Request, t deliveryTrace) {
+	h := b.traces
+	id := r.URL.Query().Get("client")
+	if id == "" || !t.Replayable {
+		http.Error(w, "specify client and a replayable publication", 409)
+		return
+	}
+	// Require a currently matching ordinary subscription. Never re-run the
+	// rule engine, mutate retained state, or move a shared group cursor.
+	var target *topic.Subscription
+	for _, s := range b.topics.GetSubscribersForGroups(t.Topic, nil) {
+		if s.ClientID == id && (target == nil || s.QoS > target.QoS) {
+			target = s
+		}
+	}
+	if target == nil {
+		http.Error(w, "client has no live ordinary subscription", 409)
+		return
+	}
+	p := *t.publication
+	p.TraceID = ""
+	next := h.begin(p, "")
+	h.record(next, "replay", id, t.ID)
+	err := b.deliverToSubscriber(target, session.Publish{TraceID: next, Topic: p.Topic, Payload: p.Payload, QoS: min(p.QoS, target.QoS), ContentType: p.ContentType, UserProperties: p.UserProperties, ResponseTopic: p.ResponseTopic, CorrelationData: p.CorrelationData})
+	if err != nil {
+		http.Error(w, err.Error(), 503)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusAccepted)
+	_ = json.NewEncoder(w).Encode(map[string]string{"id": next})
 }

@@ -348,6 +348,7 @@ func main() {
 	// admin reload endpoint.
 	adminAPI.SetReloadHandler(reload)
 	adminAPI.Mount(b.RegisterTraceRoutes)
+	adminAPI.Mount(b.RegisterHistory)
 	adminAPI.Mount(b.RegisterShadowRoutes)
 
 	// --- Configure the optional A2A over MQTT Registry ---
