@@ -2083,6 +2083,9 @@ func (b *Broker) fireClientDisconnected(ctx context.Context, clientID, reason st
 
 // processPublish runs routing and queue updates on the publishing connection.
 func (b *Broker) processPublish(clientID, resolvedTopic string, payload []byte, publishQoS byte, retain bool, userProperties map[string][]byte, responseTopic string, correlationData []byte, contentType string) error {
+	if b.tasks != nil && strings.HasPrefix(resolvedTopic, queuePrefix) {
+		return b.queueCommand(clientID, resolvedTopic, payload, retain)
+	}
 	if b.shadows != nil && strings.HasPrefix(resolvedTopic, shadowPrefix) {
 		return b.reportShadow(clientID, resolvedTopic, payload, retain)
 	}
