@@ -366,15 +366,25 @@ func main() {
 		warmUpA2ARegistry(context.Background(), b, a2aRegistry)
 	}
 
-	if os.Getenv("GROVEMQ_JOBS") == "1" {
-		if a2aRegistry == nil {
+	jobsEnabled := os.Getenv("GROVEMQ_JOBS") == "1"
+	if jobsEnabled || os.Getenv("GROVEMQ_QUEUE") == "1" {
+		var directory jobs.Directory
+		if jobsEnabled && a2aRegistry == nil {
 			log.Fatal("GROVEMQ_JOBS requires the A2A registry")
 		}
-		coordinator, err := jobs.New(b.GetStateStore(), nodeID, a2aRegistry, 30*time.Second)
+		if jobsEnabled {
+			directory = a2aRegistry
+		}
+		coordinator, err := jobs.New(b.GetStateStore(), nodeID, directory, 30*time.Second)
 		if err != nil {
 			log.Fatalf("Cannot restore checkpoint jobs: %v", err)
 		}
-		coordinator.UseScheduler(dispatch)
+		if jobsEnabled {
+			coordinator.UseScheduler(dispatch)
+		}
+		stopTasks := b.StartTasks(ctx, coordinator)
+		defer stopTasks()
+		adminAPI.Mount(b.RegisterSchedules)
 		adminAPI.Mount(coordinator.RegisterRoutes)
 	}
 

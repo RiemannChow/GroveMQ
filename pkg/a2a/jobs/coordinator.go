@@ -18,6 +18,10 @@ import (
 )
 
 type Spec struct {
+	Queue       string           `json:"queue,omitempty"`
+	RunAt       time.Time        `json:"runAt,omitempty"`
+	DelayMS     int64            `json:"delayMs,omitempty"`
+	RetryMS     int64            `json:"retryMs,omitempty"`
 	MaxAttempts int              `json:"maxAttempts,omitempty"`
 	ID          string           `json:"id"`
 	Demand      scheduler.Demand `json:"demand"`
@@ -25,10 +29,11 @@ type Spec struct {
 }
 
 type Job struct {
-	Failures int       `json:"failures,omitempty"`
-	Redrives int       `json:"redrives,omitempty"`
-	Reason   string    `json:"reason,omitempty"`
-	FailedAt time.Time `json:"failedAt,omitempty"`
+	Available time.Time `json:"available"`
+	Failures  int       `json:"failures,omitempty"`
+	Redrives  int       `json:"redrives,omitempty"`
+	Reason    string    `json:"reason,omitempty"`
+	FailedAt  time.Time `json:"failedAt,omitempty"`
 	Spec
 	Created    time.Time       `json:"created"`
 	State      string          `json:"state"`
@@ -70,7 +75,7 @@ var (
 )
 
 func New(store storage.Store, node string, dir Directory, lease time.Duration) (*Coordinator, error) {
-	if lease <= 0 || dir == nil {
+	if lease <= 0 {
 		return nil, ErrInvalid
 	}
 	scanner, ok := store.(interface {
@@ -85,7 +90,7 @@ func New(store storage.Store, node string, dir Directory, lease time.Duration) (
 			return nil
 		}
 		var j Job
-		if json.Unmarshal(raw, &j) != nil || key != c.prefix+j.ID || !validID.MatchString(j.ID) || !j.Demand.Valid() || (j.State == "running" && j.Deadline == nil) || (j.State != "queued" && j.State != "running" && j.State != "completed" && j.State != "dead") {
+		if json.Unmarshal(raw, &j) != nil || key != c.prefix+j.ID || !validID.MatchString(j.ID) || !j.Spec.valid() || (j.State == "running" && j.Deadline == nil) || (j.State != "queued" && j.State != "running" && j.State != "completed" && j.State != "dead" && j.State != "canceled") {
 			return fmt.Errorf("invalid job record %q", key)
 		}
 		c.jobs[j.ID] = j
@@ -121,7 +126,7 @@ func (c *Coordinator) UseScheduler(s *scheduler.Scheduler) {
 	defer c.mu.Unlock()
 	c.dispatch = s
 	for id, j := range c.jobs {
-		if j.active(c.now()) {
+		if j.Queue == "" && j.active(c.now()) {
 			_ = s.CommitLease(c.prefix+id, j.allocation(), nil, func() error { return nil })
 		}
 	}
@@ -134,7 +139,7 @@ func (c *Coordinator) save(j Job) (Job, error) {
 		return Job{}, err
 	}
 	write := func() error { return c.store.Set(c.prefix+j.ID, raw) }
-	if c.dispatch != nil && (j.State == "running" || c.jobs[j.ID].State == "running") {
+	if j.Queue == "" && c.dispatch != nil && (j.State == "running" || c.jobs[j.ID].State == "running") {
 		var limit *scheduler.Offer
 		if j.State == "running" && j.Epoch != c.jobs[j.ID].Epoch {
 			agent, ok := c.dir.Get(j.Worker)
@@ -159,18 +164,23 @@ func (c *Coordinator) save(j Job) (Job, error) {
 }
 
 func (c *Coordinator) Submit(spec Spec) (Job, error) {
-	if spec.MaxAttempts < 0 || spec.MaxAttempts > 1000 || !validID.MatchString(spec.ID) || !spec.Demand.Valid() || !json.Valid(spec.Input) {
+	if !spec.valid() || (spec.Queue == "" && c.dir == nil) {
 		return Job{}, ErrInvalid
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if old, ok := c.jobs[spec.ID]; ok {
-		if old.MaxAttempts == spec.MaxAttempts && old.Demand == spec.Demand && same(old.Input, spec.Input) {
+		if old.Queue == spec.Queue && old.RunAt.Equal(spec.RunAt) && old.DelayMS == spec.DelayMS && old.RetryMS == spec.RetryMS && old.MaxAttempts == spec.MaxAttempts && old.Demand == spec.Demand && same(old.Input, spec.Input) {
 			return old.clone(), nil
 		}
 		return Job{}, ErrConflict
 	}
-	return c.save(Job{Spec: spec, Created: c.now().UTC(), State: "queued"})
+	now := c.now().UTC()
+	due := spec.RunAt
+	if due.IsZero() {
+		due = now.Add(time.Duration(spec.DelayMS) * time.Millisecond)
+	}
+	return c.save(Job{Spec: spec, Created: now, Available: due, State: "queued"})
 }
 
 func same(a, b []byte) bool {
@@ -200,6 +210,9 @@ func (c *Coordinator) Get(id string) (Job, error) {
 func (c *Coordinator) Claim(worker string) (Job, bool, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.dir == nil {
+		return Job{}, false, ErrInvalid
+	}
 	agent, ok := c.dir.Get(worker)
 	if !ok || agent == nil || agent.Status != registry.StatusOnline {
 		return Job{}, false, ErrInvalid
@@ -210,7 +223,7 @@ func (c *Coordinator) Claim(worker string) (Job, bool, error) {
 	}
 	active, gpu := 0, 0
 	for _, j := range c.jobs {
-		if j.Worker == worker && j.active(now) {
+		if j.Queue == "" && j.Worker == worker && j.active(now) {
 			active++
 			gpu += j.Demand.GPU
 		}
@@ -221,17 +234,20 @@ func (c *Coordinator) Claim(worker string) (Job, bool, error) {
 	}
 	var best Job
 	for _, j := range c.jobs {
-		if j.State != "queued" {
+		if j.Queue != "" || j.State != "queued" || j.Available.After(now) {
 			continue
 		}
 		offer, eligible := scheduler.Match(*agent, j.Demand)
 		if !eligible || active >= offer.Capacity || offer.GPU-gpu < j.Demand.GPU {
 			continue
 		}
-		if best.ID == "" || j.Demand.Priority > best.Demand.Priority || (j.Demand.Priority == best.Demand.Priority && (j.Created.Before(best.Created) || j.Created.Equal(best.Created) && j.ID < best.ID)) {
+		if earlier(j, best) {
 			best = j
 		}
 	}
+	return c.take(best, worker, now)
+}
+func (c *Coordinator) take(best Job, worker string, now time.Time) (Job, bool, error) {
 	if best.ID == "" {
 		return Job{}, false, nil
 	}

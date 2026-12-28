@@ -44,3 +44,18 @@ GET `/api/v5/a2a/dead-letters` lists failed records. POST
 `/api/v5/a2a/dead-letters/{id}/redrive` with the observed `{"epoch":1}`
 after fixing the cause. Input and checkpoint survive. A stale redrive returns
 409. Configure a persistent data directory for restart recovery.
+
+## Timed MQTT publications
+
+Set `GROVEMQ_QUEUE=1` to enable schedules without a registry, or use
+`GROVEMQ_JOBS=1` to enable both. POST `/api/v5/schedules` with
+`{"id":"lamp-1","topic":"plant/lamp","payload":{"power":true},"qos":1,"delayMs":5000,"priority":7}`.
+Use an RFC3339 `runAt` instead of delayMs for an absolute UTC time. GET or
+DELETE `/api/v5/schedules/lamp-1` to inspect or cancel a pending entry.
+IDs are unique across the local job namespace. The timer polls every 250 ms.
+Each dispatch starts a new MQTT publication. Effects may repeat after a
+crash. Queue acceptance does not establish device execution.
+
+Cooperative jobs also accept runAt or delayMs and optional retryMs for
+exponential retry backoff capped at one hour. Only due work competes for
+priority (9 first), followed by creation time and job ID.
