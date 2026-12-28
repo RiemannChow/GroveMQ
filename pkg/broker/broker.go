@@ -302,6 +302,7 @@ func New(nodeID string, clusterMgr *cluster.Manager) *Broker {
 
 	// Create persistent session manager
 	persistentConfig := persistent.DefaultConfig()
+	persistentConfig.Adaptive = os.Getenv("GROVEMQ_ADAPTIVE") == "1"
 	history := newDeliveryHistory(nodeID)
 	if history != nil {
 		persistentConfig.Trace = history.record

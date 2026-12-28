@@ -13,7 +13,7 @@ func (sm *SessionManager) trace(id, stage, client, detail string) {
 
 var ErrBacklogFull = errors.New("outbound message queue full")
 
-func (sm *SessionManager) windowLocked(ps *PersistentSession) int {
+func (sm *SessionManager) ceilingLocked(ps *PersistentSession) int {
 	limit := sm.config.MaxInflightMessages
 	if ps.receiveMaximum != 0 {
 		limit = min(limit, ps.receiveMaximum)
@@ -66,6 +66,9 @@ func (sm *SessionManager) Schedule(ps *PersistentSession, incoming *QueuedMessag
 				return err
 			}
 			if !send(m) {
+				if m.QoS > 0 {
+					sm.slowLocked(ps, time.Now())
+				}
 				// A full mailbox did not consume the head. Roll back the
 				// proposed move by checkpointing the unchanged queue.
 				if sm.journal != nil && !ps.CleanSession {

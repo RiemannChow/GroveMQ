@@ -351,6 +351,7 @@ func main() {
 	adminAPI.SetReloadHandler(reload)
 	adminAPI.Mount(b.RegisterTraceRoutes)
 	adminAPI.Mount(b.RegisterHistory)
+	adminAPI.Mount(b.RegisterFlowRoutes)
 	adminAPI.Mount(b.RegisterShadowRoutes)
 	if os.Getenv("GROVEMQ_CONTEXT") == "1" {
 		adminAPI.Mount(memory.New(b.GetStateStore(), nodeID).RegisterRoutes)
