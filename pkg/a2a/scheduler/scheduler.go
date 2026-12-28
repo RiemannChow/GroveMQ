@@ -17,22 +17,27 @@ import (
 type Directory interface{ List() []registry.Entry }
 
 type Demand struct {
-	Org      string `json:"org"`
-	Unit     string `json:"unit"`
-	Skill    string `json:"skill"`
-	GPU      int    `json:"gpu,omitempty"`
-	MaxCost  int    `json:"maxCost,omitempty"`
-	Priority int    `json:"priority,omitempty"`
+	Placement    string `json:"placement,omitempty"`
+	MaxLatencyMS int    `json:"maxLatencyMs,omitempty"`
+	Org          string `json:"org"`
+	Unit         string `json:"unit"`
+	Skill        string `json:"skill"`
+	GPU          int    `json:"gpu,omitempty"`
+	MaxCost      int    `json:"maxCost,omitempty"`
+	Priority     int    `json:"priority,omitempty"`
 }
 
 func (d Demand) Valid() bool {
-	return d.Org != "" && d.Unit != "" && strings.TrimSpace(d.Skill) != "" && d.GPU >= 0 && d.MaxCost >= 0 && d.Priority >= 0 && d.Priority <= 9
+	return validPlacement(d.Placement) && d.MaxLatencyMS >= 0 && d.Org != "" && d.Unit != "" && strings.TrimSpace(d.Skill) != "" && d.GPU >= 0 && d.MaxCost >= 0 && d.Priority >= 0 && d.Priority <= 9
 }
 
 type Offer struct {
-	Capacity int `json:"capacity"`
-	GPU      int `json:"gpu"`
-	Cost     int `json:"cost"`
+	Site      string `json:"site,omitempty"`
+	Peer      string `json:"peer,omitempty"`
+	LatencyMS int    `json:"latencyMs,omitempty"`
+	Capacity  int    `json:"capacity"`
+	GPU       int    `json:"gpu"`
+	Cost      int    `json:"cost"`
 }
 
 type Stats struct {
@@ -45,6 +50,7 @@ type Stats struct {
 }
 
 type Scheduler struct {
+	links  map[string]Link
 	leases map[string]Lease
 	timers map[string]*time.Timer
 	dir    Directory
@@ -81,7 +87,7 @@ func Match(e registry.Entry, d Demand) (Offer, bool) {
 			return o, false
 		}
 	}
-	if o.Capacity < 1 || o.GPU < d.GPU || o.Cost < 0 || (d.MaxCost > 0 && o.Cost > d.MaxCost) {
+	if !matchesSite(o, d) || o.Capacity < 1 || o.GPU < d.GPU || o.Cost < 0 || (d.MaxCost > 0 && o.Cost > d.MaxCost) {
 		return o, false
 	}
 	for _, skill := range e.Card.Skills {
@@ -104,7 +110,7 @@ func (s *Scheduler) reserve(entries []registry.Entry, d Demand) (*Reservation, b
 	eligible := false
 	for _, e := range entries {
 		o, ok := Match(e, d)
-		if !ok {
+		if !ok || !s.reachable(o) {
 			continue
 		}
 		eligible = true
@@ -112,7 +118,7 @@ func (s *Scheduler) reserve(entries []registry.Entry, d Demand) (*Reservation, b
 		if st.Active >= o.Capacity || o.GPU-st.GPUInUse < d.GPU {
 			continue
 		}
-		v := score(st, o)
+		v := score(st, o) + s.distance(o, d)
 		if best == "" || v < low || (v == low && e.Address < best) {
 			best, low = e.Address, v
 		}

@@ -411,6 +411,20 @@ func main() {
 		defer links.Close()
 		adminAPI.Mount(links.RegisterRoutes)
 		links.Start(ctx)
+		if dispatch != nil {
+			stopWatching := dispatch.WatchLinks(ctx, func() map[string]scheduler.Link {
+				snapshot, err := links.Status()
+				if err != nil {
+					return nil
+				}
+				out := make(map[string]scheduler.Link, len(snapshot))
+				for peer, st := range snapshot {
+					out[peer] = scheduler.Link{Retrying: st.Retrying, PendingBytes: st.PendingBytes}
+				}
+				return out
+			})
+			defer stopWatching()
+		}
 	}
 
 	// Dashboard Server

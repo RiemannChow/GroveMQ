@@ -241,6 +241,9 @@ func (c *Coordinator) Claim(worker string) (Job, bool, error) {
 		if !eligible || active >= offer.Capacity || offer.GPU-gpu < j.Demand.GPU {
 			continue
 		}
+		if c.dispatch != nil && !c.dispatch.CanClaim(offer, j.Demand, now.Sub(j.Available)) {
+			continue
+		}
 		if earlier(j, best) {
 			best = j
 		}

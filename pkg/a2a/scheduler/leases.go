@@ -36,7 +36,7 @@ func (s *Scheduler) CommitLease(id string, next Lease, limit *Offer, persist fun
 	defer s.mu.Unlock()
 	if limit != nil {
 		st := s.usage(next.Address)
-		if st.Active >= limit.Capacity || limit.GPU-st.GPUInUse < next.GPU {
+		if !s.reachable(*limit) || st.Active >= limit.Capacity || limit.GPU-st.GPUInUse < next.GPU {
 			return ErrUnavailable
 		}
 	}
