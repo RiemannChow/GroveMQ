@@ -132,6 +132,22 @@ func (c *Coordinator) UseScheduler(s *scheduler.Scheduler) {
 	}
 }
 
+// DetachScheduler retires only this coordinator's local reservations.
+// The lease records in storage stay intact for the incoming owner.
+func (c *Coordinator) DetachScheduler() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.dispatch == nil {
+		return
+	}
+	for id, j := range c.jobs {
+		if j.Queue == "" && j.State == "running" {
+			_ = c.dispatch.CommitLease(c.prefix+id, scheduler.Lease{}, nil, func() error { return nil })
+		}
+	}
+	c.dispatch = nil
+}
+
 // A failed write must never publish a new lease or a successful completion.
 func (c *Coordinator) save(j Job) (Job, error) {
 	raw, err := json.Marshal(j)
