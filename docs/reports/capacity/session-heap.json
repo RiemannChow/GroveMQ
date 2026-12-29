@@ -1,0 +1,66 @@
+{
+  "before3": [
+    {
+      "mode": "sessions",
+      "sessions": 1000000,
+      "verified": 1000000,
+      "openMs": 1799,
+      "lookupMs": 468,
+      "heapBytes": 569549080,
+      "go": "go1.27.3",
+      "platform": "darwin/amd64"
+    },
+    {
+      "mode": "sessions",
+      "sessions": 1000000,
+      "verified": 1000000,
+      "openMs": 2913,
+      "lookupMs": 984,
+      "heapBytes": 569573664,
+      "go": "go1.27.3",
+      "platform": "darwin/amd64"
+    },
+    {
+      "mode": "sessions",
+      "sessions": 1000000,
+      "verified": 1000000,
+      "openMs": 2974,
+      "lookupMs": 1028,
+      "heapBytes": 569556448,
+      "go": "go1.27.3",
+      "platform": "darwin/amd64"
+    }
+  ],
+  "after3": [
+    {
+      "mode": "sessions",
+      "sessions": 1000000,
+      "verified": 1000000,
+      "openMs": 1456,
+      "lookupMs": 408,
+      "heapBytes": 425568320,
+      "go": "go1.27.3",
+      "platform": "darwin/amd64"
+    },
+    {
+      "mode": "sessions",
+      "sessions": 1000000,
+      "verified": 1000000,
+      "openMs": 1424,
+      "lookupMs": 432,
+      "heapBytes": 425543680,
+      "go": "go1.27.3",
+      "platform": "darwin/amd64"
+    },
+    {
+      "mode": "sessions",
+      "sessions": 1000000,
+      "verified": 1000000,
+      "openMs": 1510,
+      "lookupMs": 405,
+      "heapBytes": 425529072,
+      "go": "go1.27.3",
+      "platform": "darwin/amd64"
+    }
+  ]
+}

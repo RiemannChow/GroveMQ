@@ -1,0 +1,31 @@
+{
+  "mode": "tcp",
+  "address": "",
+  "run": "run1k",
+  "shard": 0,
+  "shards": 1,
+  "count": 1000,
+  "rate": 250,
+  "start": "2026-12-29T13:46:06.285361Z",
+  "holdNs": 5000000000,
+  "ready": "2026-12-29T13:46:10.287064Z",
+  "finalProbe": "2026-12-29T13:46:15.287274Z",
+  "connack": 1000,
+  "pingresp": 1000,
+  "brokerConnections": 1000,
+  "combinedHeapBytes": 10417024,
+  "dialAndConnack": {
+    "p50us": 596,
+    "p95us": 1461,
+    "p99us": 2341,
+    "maxUs": 5706
+  },
+  "finalPing": {
+    "p50us": 177,
+    "p95us": 657,
+    "p99us": 1808,
+    "maxUs": 3696
+  },
+  "go": "go1.27.3",
+  "platform": "darwin/amd64"
+}
