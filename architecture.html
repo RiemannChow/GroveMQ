@@ -81,7 +81,7 @@
         <li><b>协作诊断</b>规则按事件 ID 创建工作流。日志分析和图像识别可并行执行。</li>
         <li><b>人工审批</b>负责人确认后，执行 Agent 才领取需要审批的步骤。</li>
       </ol>
-      <p>示例需配置窗口、规则、工作流和对应的 Agent。任务和共享记忆使用单写节点，历史与窗口按节点记录。集群转发消息时不会复制任务状态。</p>
+      <p>示例需配置窗口、规则、工作流和对应的 Agent。任务和共享记忆由单个节点写入。启用 <a class="link" href="https://github.com/RiemannChow/GroveMQ/blob/main/docs/task-ha.md">etcd 自动接管</a> 后，备用节点可恢复工作流、检查点和审批状态。历史与窗口仍按节点记录。</p>
     </div>
   </div>
 </section>

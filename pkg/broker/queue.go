@@ -34,18 +34,22 @@ type queueCommand struct {
 }
 
 func (b *Broker) executeQueue(queue, action, worker string, p queueCommand) (*jobs.Job, error) {
+	tasks, err := b.currentTasks()
+	if err != nil {
+		return nil, err
+	}
 	switch action {
 	case "publish":
-		j, err := b.tasks.Submit(jobs.Spec{ID: p.ID, Queue: queue, Demand: scheduler.Demand{Priority: p.Priority}, Input: p.Data, MaxAttempts: p.MaxAttempts, DelayMS: p.DelayMS, RunAt: p.RunAt, RetryMS: p.RetryMS})
+		j, err := tasks.Submit(jobs.Spec{ID: p.ID, Queue: queue, Demand: scheduler.Demand{Priority: p.Priority}, Input: p.Data, MaxAttempts: p.MaxAttempts, DelayMS: p.DelayMS, RunAt: p.RunAt, RetryMS: p.RetryMS})
 		return &j, err
 	case "claim":
-		j, ok, err := b.tasks.ClaimQueue(queue, worker)
+		j, ok, err := tasks.ClaimQueue(queue, worker)
 		if !ok {
 			return nil, err
 		}
 		return &j, nil
 	case "ack", "nack", "heartbeat", "release":
-		previous, err := b.tasks.Get(p.ID)
+		previous, err := tasks.Get(p.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -58,7 +62,7 @@ func (b *Broker) executeQueue(queue, action, worker string, p queueCommand) (*jo
 				p.Data = json.RawMessage("null")
 			}
 		}
-		j, err := b.tasks.Update(p.ID, action, jobs.Update{Worker: worker, Epoch: p.Epoch, Data: p.Data, Reason: p.Reason, Permanent: p.Permanent})
+		j, err := tasks.Update(p.ID, action, jobs.Update{Worker: worker, Epoch: p.Epoch, Data: p.Data, Reason: p.Reason, Permanent: p.Permanent})
 		return &j, err
 	default:
 		return nil, jobs.ErrInvalid
@@ -99,7 +103,7 @@ func (b *Broker) queueCommand(client, name string, raw []byte, retain bool) erro
 		Error  string    `json:"error,omitempty"`
 	}{Action: action, Job: result}
 	if err != nil {
-		if !errors.Is(err, jobs.ErrInvalid) && !errors.Is(err, jobs.ErrConflict) && !errors.Is(err, jobs.ErrNotFound) {
+		if !errors.Is(err, errTaskStandby) && !errors.Is(err, jobs.ErrInvalid) && !errors.Is(err, jobs.ErrConflict) && !errors.Is(err, jobs.ErrNotFound) {
 			return err
 		}
 		response.Job = nil

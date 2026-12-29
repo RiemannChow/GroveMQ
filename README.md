@@ -34,7 +34,7 @@ GroveMQ combines an MQTT Broker, Agent Runtime, Task Engine and IoT Platform in 
 
 ## 🏛️ Architecture
 
-See the [product architecture](https://grovemq.riemann-chow.cn/architecture.html#platform) and [operations guide](docs/operations.md). Cluster routing forwards messages across brokers. Jobs, workflows and shared context use a single writer. Restart recovery requires persistent storage.
+See the [product architecture](https://grovemq.riemann-chow.cn/architecture.html#platform) and [operations guide](docs/operations.md). Cluster routing forwards messages across brokers. Use a persistent directory for local recovery or enable [etcd-backed automatic takeover](docs/task-ha.md) for jobs, workflows and shared context.
 
 [History](docs/history.md) · [MQTT queues](docs/mqtt-queue.md) · [Workflows](docs/workflows.md) · [Agent context](docs/agent-memory.md) · [Placement](docs/placement.md) · [Device streams](docs/device-streams.md)
 

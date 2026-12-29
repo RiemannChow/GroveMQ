@@ -34,7 +34,7 @@ GroveMQ 使用 Go 实现 MQTT Broker、Agent Runtime、Task Engine 和 IoT Platf
 
 ## 🏛️ 整体架构
 
-查看[产品架构](https://grovemq.riemann-chow.cn/architecture.html#platform)和[协作控制台指南](docs/operations.md)。消息集群支持跨节点转发。工作流、任务与共享上下文使用单写节点，重启恢复需要持久化目录。
+查看[产品架构](https://grovemq.riemann-chow.cn/architecture.html#platform)和[协作控制台指南](docs/operations.md)。消息集群支持跨节点转发。默认使用本地持久化目录恢复任务。可配置 [etcd 租约与自动接管](docs/task-ha.md)，让备用节点恢复任务、工作流和共享上下文。
 
 [历史回放](docs/history.md) · [MQTT 队列](docs/mqtt-queue.md) · [工作流](docs/workflows.md) · [共享记忆](docs/agent-memory.md) · [云边调度](docs/placement.md) · [设备流计算](docs/device-streams.md)
 

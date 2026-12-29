@@ -11,7 +11,7 @@
 | Task Engine | 设置 `GROVEMQ_JOBS=1` 并开启注册中心，启用[任务、定时消息、死信](checkpoint-jobs.md)和[工作流](workflows.md)。只用 [MQTT 任务队列](mqtt-queue.md)和定时消息可单独设置 `GROVEMQ_QUEUE=1`。 |
 | IoT Platform | 分别配置[设备影子](device-shadows.md)、[云边同步](edge-sync.md)和[滑动窗口](device-streams.md)。遥测窗口默认只发事件，写入设备期望状态需要明确配置。 |
 
-需要跨重启恢复时，请固定节点 ID，并把 `GROVEMQ_DATA_DIR` 指向持久卷。将同一队列、工作流和共享上下文的写入固定到一个节点。集群消息路由不会复制这些状态。切换节点时请核对数据归属。
+需要跨重启恢复时，请固定节点 ID，并把 `GROVEMQ_DATA_DIR` 指向持久卷。将同一队列、工作流和共享上下文的写入固定到一个节点。启用 [etcd 任务接管](task-ha.md) 后，通过 `/api/v5/task-ha/ready` 选择已恢复的写入节点，故障时重新连接。现有单机记录不会自动迁移。
 
 ## 从草稿到审批
 

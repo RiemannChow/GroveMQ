@@ -54,6 +54,7 @@ import (
 	"github.com/turtacn/grovemq/pkg/monitor"
 	clusterpb "github.com/turtacn/grovemq/pkg/proto/cluster"
 	"github.com/turtacn/grovemq/pkg/storage"
+	"github.com/turtacn/grovemq/pkg/taskha"
 	"github.com/turtacn/grovemq/pkg/tls"
 	"google.golang.org/grpc"
 )
@@ -354,7 +355,9 @@ func main() {
 	adminAPI.Mount(b.RegisterFlowRoutes)
 	adminAPI.Mount(b.RegisterWindowRoutes)
 	adminAPI.Mount(b.RegisterShadowRoutes)
-	if os.Getenv("GROVEMQ_CONTEXT") == "1" {
+	taskEndpoints := os.Getenv("GROVEMQ_TASK_ETCD")
+	contextEnabled := os.Getenv("GROVEMQ_CONTEXT") == "1"
+	if contextEnabled && taskEndpoints == "" {
 		adminAPI.Mount(memory.New(b.GetStateStore(), nodeID).RegisterRoutes)
 	}
 
@@ -375,7 +378,11 @@ func main() {
 	}
 
 	jobsEnabled := os.Getenv("GROVEMQ_JOBS") == "1"
-	if jobsEnabled || os.Getenv("GROVEMQ_QUEUE") == "1" {
+	tasksEnabled := jobsEnabled || os.Getenv("GROVEMQ_QUEUE") == "1"
+	if taskEndpoints != "" && !tasksEnabled {
+		log.Fatal("GROVEMQ_TASK_ETCD requires GROVEMQ_QUEUE or GROVEMQ_JOBS")
+	}
+	if tasksEnabled {
 		var directory jobs.Directory
 		if jobsEnabled && a2aRegistry == nil {
 			log.Fatal("GROVEMQ_JOBS requires the A2A registry")
@@ -383,25 +390,51 @@ func main() {
 		if jobsEnabled {
 			directory = a2aRegistry
 		}
-		coordinator, err := jobs.New(b.GetStateStore(), nodeID, directory, 30*time.Second)
-		if err != nil {
-			log.Fatalf("Cannot restore checkpoint jobs: %v", err)
-		}
-		if jobsEnabled {
-			coordinator.UseScheduler(dispatch)
-			flows, err := workflow.New(b.GetStateStore(), nodeID, coordinator)
-			if err != nil {
-				log.Fatalf("Cannot restore workflows: %v", err)
+		if taskEndpoints != "" {
+			ttl := int64(12)
+			if raw := os.Getenv("GROVEMQ_TASK_TTL"); raw != "" {
+				ttl, err = strconv.ParseInt(raw, 10, 64)
+				if err != nil {
+					log.Fatal("invalid GROVEMQ_TASK_TTL")
+				}
 			}
-			ruleEngine.RegisterAction(workflow.Action, flows)
-			adminAPI.Mount(flows.RegisterRoutes)
-			stopFlows := flows.Start(ctx)
-			defer stopFlows()
+			client, err := taskha.Dial(taskEndpoints, os.Getenv("GROVEMQ_TASK_CA"), os.Getenv("GROVEMQ_TASK_CERT"), os.Getenv("GROVEMQ_TASK_KEY"))
+			if err != nil {
+				log.Fatalf("Cannot configure task HA: %v", err)
+			}
+			defer client.Close()
+			node, err := taskha.Start(ctx, client, taskha.Options{Node: nodeID, Namespace: os.Getenv("GROVEMQ_TASK_NAMESPACE"), TTL: ttl, Directory: directory, Scheduler: dispatch, Context: contextEnabled})
+			if err != nil {
+				log.Fatalf("Cannot start task HA: %v", err)
+			}
+			defer node.Close()
+			if jobsEnabled {
+				ruleEngine.RegisterAction(workflow.Action, node)
+			}
+			adminAPI.Mount(node.RegisterRoutes)
+			stopTasks := b.StartHATasks(ctx, node.Tasks)
+			defer stopTasks()
+		} else {
+			coordinator, err := jobs.New(b.GetStateStore(), nodeID, directory, 30*time.Second)
+			if err != nil {
+				log.Fatalf("Cannot restore checkpoint jobs: %v", err)
+			}
+			if jobsEnabled {
+				coordinator.UseScheduler(dispatch)
+				flows, err := workflow.New(b.GetStateStore(), nodeID, coordinator)
+				if err != nil {
+					log.Fatalf("Cannot restore workflows: %v", err)
+				}
+				ruleEngine.RegisterAction(workflow.Action, flows)
+				adminAPI.Mount(flows.RegisterRoutes)
+				stopFlows := flows.Start(ctx)
+				defer stopFlows()
+			}
+			stopTasks := b.StartTasks(ctx, coordinator)
+			defer stopTasks()
+			adminAPI.Mount(coordinator.RegisterRoutes)
 		}
-		stopTasks := b.StartTasks(ctx, coordinator)
-		defer stopTasks()
 		adminAPI.Mount(b.RegisterSchedules)
-		adminAPI.Mount(coordinator.RegisterRoutes)
 	}
 
 	if raw := os.Getenv("GROVEMQ_EDGE_LINKS"); raw != "" {

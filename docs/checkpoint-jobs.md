@@ -1,5 +1,7 @@
 # Cooperative jobs and checkpoints
 
+For automatic broker failover see [Task HA](task-ha.md). The following defaults apply to a local coordinator.
+
 Enable the A2A registry and `GROVEMQ_JOBS=1`. Use a stable broker node ID
 and `GROVEMQ_DATA_DIR` for restart recovery. Send all calls for one queue to
 the same coordinator. This admin API is for trusted worker services. It is
