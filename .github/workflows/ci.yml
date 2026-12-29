@@ -41,6 +41,9 @@ jobs:
       - name: Run unit and package tests
         run: go test -race ./pkg/... ./cmd/...
 
+      - name: Verify task fencing and recovery with ephemeral etcd members
+        run: bash scripts/test-task-ha.sh
+
   build:
     name: Build
     runs-on: ubuntu-latest
