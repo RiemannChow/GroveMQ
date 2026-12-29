@@ -59,6 +59,13 @@ jobs:
       - name: Build the application
         run: go build -v ./cmd/grovemq
 
+      - name: Verify one million indexed sessions and a separate loopback TCP sample
+        run: |
+          go build -o "$RUNNER_TEMP/capacity" ./cmd/grovemq-capacity
+          "$RUNNER_TEMP/capacity" -mode sessions -n 1000000
+          "$RUNNER_TEMP/capacity" -mode tcp -n 200 -hold 2s > "$RUNNER_TEMP/live.json"
+          "$RUNNER_TEMP/capacity" -mode summary -expect 200 -hold 2s "$RUNNER_TEMP/live.json"
+
   contract-test:
     name: Contract Test
     runs-on: ubuntu-latest

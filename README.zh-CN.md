@@ -42,6 +42,8 @@ GroveMQ 使用 Go 实现 MQTT Broker、Agent Runtime、Task Engine 和 IoT Platf
 
 > 手绘源文件：[architecture-layers.svg](assets/images/architecture-layers.svg)
 
+[容量实测与分机验收方法](docs/capacity.md)覆盖 100 万会话索引和 1 万真实 MQTT 连接，分别记录内存与延迟。
+
 ## 🌟 核心特性
 
 *   **MQTT v3.1.1 / v5.0 协议内核**：支持客户端连接（`CONNECT`）、主题订阅（`SUBSCRIBE`）、消息发布（`PUBLISH`）等核心能力，并支持 MQTT 5.0 属性与原因码。

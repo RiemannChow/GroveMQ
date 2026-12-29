@@ -42,6 +42,8 @@ See the [product architecture](https://grovemq.riemann-chow.cn/architecture.html
 
 > Hand-drawn source: [architecture-layers.svg](assets/images/architecture-layers.svg)
 
+[Capacity measurements and distributed validation](docs/capacity.md) cover one million indexed sessions and a separate test of 10,000 live MQTT connections.
+
 ## 🌟 Features
 
 *   **Core MQTT v3.1.1 / v5.0 Broker**: Supports essential MQTT functionalities, including client connections (`CONNECT`), topic subscriptions (`SUBSCRIBE`), and message publishing (`PUBLISH`), with MQTT 5.0 properties and reason codes.

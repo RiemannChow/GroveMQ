@@ -405,11 +405,13 @@ func (sm *SessionManager) OpenSessionWithLimit(clientID string, cleanStart bool,
 		OwnerNode: sm.config.NodeID,
 		ClientID:  clientID, CleanSession: expiry == 0, Connected: true, receiveMaximum: receiveMaximum,
 		CreatedAt: now, LastActivity: now, ExpiryInterval: expiry,
-		Subscriptions: make(map[string]byte),
-		InflightQoS1:  make(map[uint16]*InflightMessage),
-		InflightQoS2:  make(map[uint16]*InflightMessage),
 	}
+	// Clean clients often stay idle. Allocate maps under the session lock on
+	// first subscribe or QoS delivery. Preserve the durable snapshot format.
 	if !ps.CleanSession {
+		ps.Subscriptions = make(map[string]byte)
+		ps.InflightQoS1 = make(map[uint16]*InflightMessage)
+		ps.InflightQoS2 = make(map[uint16]*InflightMessage)
 		if err := sm.saveSession(ps); err != nil {
 			return nil, false, err
 		}
@@ -422,6 +424,9 @@ func (sm *SessionManager) OpenSessionWithLimit(clientID string, cleanStart bool,
 func (ps *PersistentSession) SubscriptionsSnapshot() map[string]byte {
 	ps.mu.RLock()
 	defer ps.mu.RUnlock()
+	if ps.Subscriptions == nil {
+		return map[string]byte{}
+	}
 	return maps.Clone(ps.Subscriptions)
 }
 
@@ -552,6 +557,9 @@ func (sm *SessionManager) AddSubscription(clientID, topic string, qos byte) erro
 	session.mu.Lock()
 	defer session.mu.Unlock()
 
+	if session.Subscriptions == nil {
+		session.Subscriptions = make(map[string]byte)
+	}
 	session.Subscriptions[topic] = qos
 	session.LastActivity = time.Now()
 

@@ -23,6 +23,7 @@ dist/
 
 # Built executables (root-anchored so cmd/grovemq/ and cmd/dashboard-demo/ source files stay tracked)
 /grovemq
+/grovemq-capacity
 /dashboard-demo
 
 # Log files

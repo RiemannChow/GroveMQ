@@ -666,8 +666,14 @@ func (b *Broker) StartServer(ctx context.Context, addr string) error {
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
+	return b.ServeMQTT(ctx, listener)
+}
+
+// ServeMQTT runs the standard packet loop on an already bound listener.
+// It owns the listener and closes it on cancellation.
+func (b *Broker) ServeMQTT(ctx context.Context, listener net.Listener) error {
 	defer listener.Close()
-	log.Printf("MQTT broker listening on %s", addr)
+	log.Printf("MQTT broker listening on %s", listener.Addr())
 
 	go func() {
 		for {
@@ -677,6 +683,9 @@ func (b *Broker) StartServer(ctx context.Context, addr string) error {
 				case <-ctx.Done():
 					return
 				default:
+					if errors.Is(err, net.ErrClosed) {
+						return
+					}
 					log.Printf("Failed to accept connection: %v", err)
 				}
 				continue
@@ -2510,12 +2519,17 @@ func (b *Broker) RouteToLocalSharedSubscribers(topicName string, payload []byte,
 	b.deliverPublication(cluster.Publication{Topic: topicName, Payload: payload, QoS: publishQoS}, groups)
 }
 
+// ConnectionCount reads the session count without materializing the admin connection list.
+func (b *Broker) ConnectionCount() int {
+	b.connMu.RLock()
+	defer b.connMu.RUnlock()
+	return len(b.connections)
+}
+
 // localLoad reports this node's live connection counts for the load table.
 // It is called on the control plane (SyncNodeStatus probe), never per PUBLISH.
 func (b *Broker) localLoad() cluster.NodeLoad {
-	b.connMu.RLock()
-	conns := int64(len(b.connections))
-	b.connMu.RUnlock()
+	conns := int64(b.ConnectionCount())
 	return cluster.NodeLoad{
 		NodeId:         b.nodeID,
 		Connections:    conns,
